@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Claude Code 状态栏：实时解码速度 + 累积用量。
 
+源码仓库：https://github.com/wangminle/claude-code-plugins-from-fenix
+脚本路径：1-claude中显示实时解码速度和累积用量/statusline-tokens.py
+
 ═══════════════════════════════════════════════════════════════════
 一、长什么样
 ═══════════════════════════════════════════════════════════════════
@@ -757,6 +760,7 @@ def track_transcript(tp, api_ms, use_cache=True):
         else:
             last_api = state.get("last_api_ms", state["base_api_ms"])
             base_api = state["base_api_ms"]
+            small_api_rollback = last_api * 0.5 < api_ms < last_api
             if api_ms == 0 and last_api > 0:
                 # 瞬时空 cost 帧或 --resume 首帧：绝不覆写已存基线，也不写盘；
                 # 仅返回实时 total_out，等下一个有效 api_ms 再判定是否续跑或重启。
@@ -791,27 +795,35 @@ def track_transcript(tp, api_ms, use_cache=True):
                     state["prompt"] = new_prompt
                 dirty = True
             elif (
-                api_ms < last_api
+                small_api_rollback
                 and total_out == prev_out
                 and new_prompt is None
-                and api_ms > last_api * 0.5
             ):
                 # 并发乱序的旧刷新帧（无新输出、api_ms 仅小幅落后于已落盘新帧）：
                 # 不触发 reset，也不覆写缓存。
                 skip_save = True
             elif api_ms < last_api or api_ms < base_api:
-                # 会话累计值正常只增不减；异常回退时只重置本轮基线。
-                # --resume 恢复的累计值不构成回退，平均始终用 total_out/api_ms。
-                if base_at_prompt is not None and base_at_prompt == prev_out:
-                    state["base_api_ms"] = 0
-                    state["base_out"] = prev_out
-                elif base_at_prompt is None:
-                    state["base_api_ms"] = 0
-                    state["base_out"] = prev_out
-                else:
-                    # 本块在新提问前还混有旧轮次输出：分子与分母同时对齐到「此刻」。
+                ref_api = max(last_api, base_api)
+                is_new_prompt_only = (
+                    new_prompt is not None
+                    and new_prompt != state.get("prompt")
+                    and total_out == prev_out
+                )
+                if (
+                    api_ms > ref_api * 0.5
+                    or is_new_prompt_only
+                    or (base_at_prompt is not None and base_at_prompt != prev_out)
+                ):
+                    # 恢复或压缩后，累计耗时可能略低于缓存；新提问帧尚无新输出
+                    # 或混有旧轮输出时，也不能把当前耗时归入新轮分母。
+                    # 统一用当前帧对齐两条基线，并落盘更新 last_api_ms。
                     state["base_api_ms"] = api_ms
                     state["base_out"] = total_out
+                else:
+                    # 同一轮内大幅回退（或新提问同块已带新输出的大幅回退）：
+                    # 视为重新从 0 计时，保留本轮已消耗的 API 耗时与新输出。
+                    state["base_api_ms"] = 0
+                    state["base_out"] = prev_out
                 if new_prompt:
                     state["prompt"] = new_prompt
                 dirty = True

@@ -79,7 +79,7 @@ function Ensure-Data {
     if ($s -isnot [System.Management.Automation.PSCustomObject]) {
       Fail "名单文件结构错误：$DataFile（skills 必须是对象数组，字段必须是字符串）"
     }
-    foreach ($key in @('name', 'type', 'repo', 'path', 'version', 'version_kind', 'description')) {
+    foreach ($key in @('name', 'type', 'repo', 'path', 'version', 'version_kind', 'description', 'skill_name')) {
       if ($s.PSObject.Properties[$key] -and $null -ne $s.$key -and $s.$key -isnot [string]) {
         Fail "名单文件结构错误：$DataFile（字段 $key 必须是字符串）"
       }
@@ -610,7 +610,11 @@ function Sync-One($data, $name, $latest, [bool]$force = $false, [bool]$dry = $fa
     $missingMd = $true
   }
   $sname = Get-SkillName $skillMd
-  if ($sname -and $sname -ne $name) { Write-Warn "$name：目录名与 SKILL.md 的 name（$sname）不一致" }
+  $skillName = $name
+  if ($entry.PSObject.Properties['skill_name'] -and $entry.skill_name) { $skillName = [string]$entry.skill_name }
+  if ($sname -and $sname -cne $skillName) {
+    Write-Warn "$name：SKILL.md 的 name（$sname）与预期名称（$skillName）不一致"
+  }
 
   $inst = Get-InstalledVersion $name
   if ($inst) {
@@ -937,9 +941,13 @@ function Cmd-Check([bool]$network = $false) {
 
   foreach ($s in $data.skills) {
     $name = [string]$s.name
-    if ($name -notmatch '^[a-z0-9][a-z0-9-]*$') { Write-ErrLine "名称不合法（需小写字母/数字/连字符）：$name"; $errors++ }
+    if ($name -cnotmatch '\A[a-z0-9][a-z0-9-]*\z') { Write-ErrLine "名称不合法（需小写字母/数字/连字符）：$name"; $errors++ }
+    if ($s.PSObject.Properties['skill_name'] -and $s.skill_name) {
+      $sn = [string]$s.skill_name
+      if ($sn -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z') { Write-ErrLine "$name：skill_name 不合法（只允许字母/数字/点/下划线/连字符，当前：$sn）"; $errors++ }
+    }
     if (-not $s.type) { Write-ErrLine "$name：type 为空"; $errors++ }
-    if ([string]$s.repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { Write-ErrLine "$name：repo 需为 owner/name（当前：$($s.repo)）"; $errors++ }
+    if ([string]$s.repo -notmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') { Write-ErrLine "$name：repo 需为 owner/name（当前：$($s.repo)）"; $errors++ }
     $path = Normalize-SkillPath ([string]$s.path)
     if (-not (Test-SkillPath $path)) { Write-ErrLine "$name：path 必须是相对路径、使用正斜杠且不能包含 ..（$path）"; $errors++ }
     if (-not $s.version) { Write-ErrLine "$name：version 为空（先运行 refresh $name）"; $errors++ }
@@ -1164,6 +1172,7 @@ try {
     }
     default { Fail "未知命令：$Command（运行 .\fenix-selected-skills.ps1 help）" }
   }
+  exit 0
 } catch {
   Write-ErrLine $_.Exception.Message
   exit 1

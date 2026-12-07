@@ -586,6 +586,28 @@ class SkillsScriptTest(unittest.TestCase):
         )
         self.assertIn("不一致", proc.stdout + proc.stderr)
 
+    def test_sync_accepts_only_declared_frontmatter_name(self):
+        entry = self.read_data()["skills"][0]
+        self.write_data([
+            dict(entry, name="short-name", skill_name="root-skill"),
+            dict(entry, name="wrong-name", skill_name="expected-name"),
+        ])
+        self.run_script("install", "--target", self.target)
+        proc = self.run_script("sync", "--dry-run", "--target", self.target)
+        output = proc.stdout + proc.stderr
+        self.assertIn("short-name 已是最新", output)
+        self.assertNotIn("short-name：", output)
+        self.assertIn("wrong-name：", output)
+        self.assertIn("不一致", output)
+
+    def test_invalid_skill_name_fails_check(self):
+        entry = self.read_data()["skills"][0]
+        for bad in ("bad name", "bad\nname", "root-skill\n", "root-\x00skill", "../evil"):
+            with self.subTest(skill_name=bad):
+                self.write_data([dict(entry, skill_name=bad)])
+                proc = self.run_script("check", expected=1)
+                self.assertIn("skill_name", proc.stdout + proc.stderr)
+
     def test_non_directory_sync_message_is_not_contradictory(self):
         self.target.mkdir(parents=True)
         (self.target / "root-skill").write_text("file\n", encoding="utf-8")
@@ -1001,6 +1023,105 @@ class PowerShellSkillsScriptTest(SkillsScriptTest):
             f"command: {args}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
         )
         return proc
+
+
+@unittest.skipUnless(
+    os.environ.get("FENIX_TEST_DOCKER_PWSH") == "1" and os.name != "nt",
+    "设置 FENIX_TEST_DOCKER_PWSH=1 后验证 Git Bash 到 PowerShell 的转交",
+)
+class GitBashPowerShellHandoffTest(unittest.TestCase):
+    def test_unicode_script_and_target_survive_native_argument_boundary(self):
+        image = ensure_docker_image(
+            os.environ.get("FENIX_PWSH_IMAGE", DEFAULT_PWSH_IMAGE),
+            "Dockerfile.pwsh", auto_build="FENIX_PWSH_IMAGE" not in os.environ,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / "bin"
+            bindir.mkdir()
+            stubs = {
+                "uname": "printf '%s\\n' MINGW64_NT-10.0",
+                "cygpath": '''
+for path; do :; done
+case "$path" in /c/*) path=${path#/c} ;; esac
+printf '%s\\n' "$path"
+''',
+                "pwsh.exe": '''
+export LC_ALL=C
+case "$*" in
+  *[![:print:]]*) printf '%s\\n' 'native argument lost Unicode' >&2; exit 64 ;;
+esac
+exec pwsh "$@"
+''',
+            }
+            for name, body in stubs.items():
+                stub = bindir / name
+                stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+                stub.chmod(0o755)
+
+            script_dir = root / "安装器's 中文"
+            script_dir.mkdir()
+            for name in (SOURCE.name, SOURCE.with_suffix(".ps1").name, SOURCE.with_suffix(".json").name):
+                shutil.copyfile(SOURCE.with_name(name), script_dir / name)
+            target = str(root / "目标's & $变量")
+            command = [
+                "docker", "run", "--rm", "--network", "none",
+                "-e", "OS=Windows_NT", "-e", "LC_ALL=C",
+                "-e", f"PATH={bindir}:/usr/local/bin:/usr/bin:/bin",
+                "-v", f"{root}:{root}", image, "bash", str(script_dir / SOURCE.name),
+            ]
+            for args in [(), ("--target", "/c" + target), ("--target=/c" + target,)]:
+                with self.subTest(args=args):
+                    proc = subprocess.run(
+                        [*command, "status", *args], capture_output=True,
+                        text=True, encoding="utf-8", timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    if args:
+                        self.assertIn(f"目标目录：{target}", proc.stdout)
+                    self.assertIn("未安装", proc.stdout)
+
+            (bindir / "pwsh.exe").rename(bindir / "powershell.exe")
+            proc = subprocess.run(
+                [*command, "status", "--未知"], capture_output=True,
+                text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("未知参数：--未知", proc.stdout)
+
+            # 验证 -Command 包装精确透传非零退出码（避免 Windows PS 5.1 吞退出码）。
+            exit2_script = script_dir / "fenix-selected-skills.ps1"
+            orig_ps1 = exit2_script.read_bytes()
+            exit2_script.write_text("exit 2\n", encoding="utf-8-sig")
+            proc = subprocess.run(
+                [*command, "status"], capture_output=True,
+                text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            exit2_script.write_bytes(orig_ps1)
+
+            # 无 cygpath 时必须回退 -File（并禁用 MSYS2_ARG_CONV_EXCL=*）以保留 MSYS 原生路径转换。
+            (bindir / "cygpath").unlink()
+            ascii_dir = root / "ascii-dir"
+            ascii_dir.mkdir()
+            for name in (SOURCE.name, SOURCE.with_suffix(".ps1").name, SOURCE.with_suffix(".json").name):
+                shutil.copyfile(SOURCE.with_name(name), ascii_dir / name)
+            ps_stub = bindir / "powershell.exe"
+            ps_stub.write_text(
+                "#!/bin/sh\n"
+                'if [ "${MSYS2_ARG_CONV_EXCL:-}" = "*" ]; then echo "unexpected MSYS2_ARG_CONV_EXCL" >&2; exit 91; fi\n'
+                'case " $* " in *" -File "*) ;; *) echo "expected -File fallback: $*" >&2; exit 92 ;; esac\n'
+                'exec pwsh "$@"\n',
+                encoding="utf-8",
+            )
+            ps_stub.chmod(0o755)
+            ascii_cmd = command[:-1] + [str(ascii_dir / SOURCE.name)]
+            proc = subprocess.run(
+                [*ascii_cmd, "status"], capture_output=True,
+                text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("未安装", proc.stdout)
 
 
 @unittest.skipUnless(

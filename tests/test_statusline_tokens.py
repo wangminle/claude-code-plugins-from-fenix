@@ -711,6 +711,92 @@ class TestBug040SingleTurnResume(Base):
         self.assertEqual(key_mixed, key_utf8)
 
 
+class TestIssue4ApiDurationRollback(Base):
+    def test_first_prompt_after_resume_uses_restored_duration(self):
+        self.append(assistant_line("history", 500_000))
+        self.render(51_000_000)
+        self.render(51_229_587)
+
+        self.render(51_200_000)  # 启动帧没有新内容，保留缓存以防并发乱序。
+        self.assertEqual(self.cache_state()["last_api_ms"], 51_229_587)
+        self.append(user_line("p2"))
+        self.render(51_200_000)
+        self.assertEqual(self.cache_state()["last_api_ms"], 51_200_000)
+
+        self.append(assistant_line("new", 26_000))
+        out = self.render(51_450_000)
+        self.assertIn("本轮 104.0 tok/s", out)
+        self.assertIn("平均 10.2 tok/s", out)
+
+    def test_first_prompt_after_compaction_uses_current_duration(self):
+        self.append(user_line("p1"), assistant_line("history", 1_372_903))
+        self.render(20_410_000)
+        self.append(json.dumps({"type": "system", "subtype": "compact_boundary"}))
+        self.render(20_410_000)
+        self.append(user_line("p2"))
+        self.render(20_292_283)
+
+        self.append(assistant_line("new", 15_527))
+        self.assertIn("本轮 131.6 tok/s", self.render(20_410_283))
+
+    def test_rollback_frame_with_reply_reanchors_time_and_tokens_together(self):
+        self.append(user_line("p1"), assistant_line("history", 500_000))
+        self.render(51_229_587)
+        self.append(user_line("p2"), assistant_line("first", 500))
+        self.assertNotIn("本轮", self.render(51_200_000))
+
+        self.append(assistant_line("second", 100))
+        self.assertIn("本轮 100.0 tok/s", self.render(51_201_000))
+
+    def test_large_rollback_with_prompt_and_no_output_anchors_to_current_duration(self):
+        self.append(user_line("p1"), assistant_line("history", 500_000))
+        self.render(51_229_587)
+        # 即使回退超过 50%，新提问帧尚无回复时当前耗时也不属于新轮分母。
+        self.append(user_line("p2"))
+        self.render(20_000_000)
+        self.assertEqual(self.cache_state()["base_api_ms"], 20_000_000)
+        self.assertEqual(self.cache_state()["last_api_ms"], 20_000_000)
+
+        self.append(assistant_line("new", 26_000))
+        out = self.render(20_250_000)
+        self.assertIn("本轮 104.0 tok/s", out)
+        self.assertNotIn("本轮 1.", out)
+
+    def test_small_rollback_below_base_api_anchors_to_current_duration(self):
+        self.append(assistant_line("history", 500_000))
+        self.render(51_000_000)
+        key = self.m.hashlib.sha256(self.transcript.encode()).hexdigest()[:16]
+        path = os.path.join(self.m.CACHE_DIR, key + ".json")
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        state["base_api_ms"] = 51_229_587
+        state["last_api_ms"] = 51_000_000
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+        self.append(user_line("p2"))
+        self.render(51_200_000)
+        self.append(assistant_line("new", 26_000))
+        out = self.render(51_450_000)
+        self.assertIn("本轮 104.0 tok/s", out)
+        self.assertNotIn("本轮 0.5", out)
+
+    def test_same_turn_timer_restart_without_output_keeps_elapsed_time(self):
+        # 新提问已在上一帧记录，随后计时器大幅回退且尚无新输出：
+        # 回退帧的 5s 属于本轮已消耗耗时，不能被当成新基线导致后续高估为 100 tok/s。
+        self.append(user_line("p1"), assistant_line("history", 5000))
+        self.render(60_000)
+        self.append(user_line("p2"))
+        self.render(60_000)
+
+        self.render(5_000)
+        self.assertEqual(self.cache_state()["base_api_ms"], 0)
+        self.append(assistant_line("reply", 500))
+        out = self.render(10_000)
+        self.assertIn("本轮 50.0 tok/s", out)
+        self.assertNotIn("本轮 100.0 tok/s", out)
+
+
 class TestOpenIssuesSessionAndWindows(Base):
     def test_resume_restored_session_duration_uses_session_average(self):
         self.append(

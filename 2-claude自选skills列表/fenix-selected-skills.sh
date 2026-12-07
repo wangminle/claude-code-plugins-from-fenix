@@ -29,8 +29,6 @@
 # 版本口径：仓库有语义化 tag 取最新 tag，否则取默认分支 HEAD 提交 SHA。
 
 set -euo pipefail
-# macOS Bash 3.2 在不支持的 C.UTF-8 locale 下会把中文标点误并入变量名。
-export LC_ALL=C
 # 仓库私有或不存在时禁止 git 在终端等待账号密码（脚本场景直接失败而不是卡住）。
 export GIT_TERMINAL_PROMPT=0
 
@@ -46,6 +44,55 @@ STATE_FILE="${SKILLS_STATE_FILE:-$SKILLS_DIR/.skills-manager.json}"
 GITHUB="https://github.com"
 TYPE_ORDER='["文档处理","内容抓取","内容创作","前端开发","开发流程","工程工具","项目管理","浏览器自动化","辅助增强"]'
 
+run_powershell() {
+  local ps_cmd="$1" script="$2" short_script="" i path prefix payload
+  shift 2
+
+  # 缺少 cygpath 时无法在脚本内将 POSIX 路径转为 Windows 路径；
+  # 直接回退到 -File，保留 MSYS/Git Bash 对脚本与参数的原生路径转换。
+  if ! command -v cygpath >/dev/null 2>&1; then
+    exec "$ps_cmd" -NoProfile -ExecutionPolicy Bypass -File "$script" ${@+"$@"}
+  fi
+
+  script="$(LC_ALL=C.UTF-8 cygpath -w -- "$script")"
+  if ! command -v base64 >/dev/null 2>&1; then
+    short_script="$(LC_ALL=C.UTF-8 cygpath -d -- "$script" 2>/dev/null || true)"
+    if [ -n "$short_script" ]; then script="$short_script"; fi
+    exec "$ps_cmd" -NoProfile -ExecutionPolicy Bypass -File "$script" ${@+"$@"}
+  fi
+
+  local ps_args=("$script" ${@+"$@"})
+
+  # 载荷内的参数不会经过 MSYS 自动路径转换，单独转换 --target 的 POSIX 绝对路径。
+  shopt -s nocasematch
+  case "${1-}" in
+    sync|install|update|status)
+      for ((i = 2; i < ${#ps_args[@]}; i++)); do
+        case "${ps_args[i]}" in
+          --target) i=$((i + 1)); path="${ps_args[i]-}"; prefix="" ;;
+          --target=*) path="${ps_args[i]#*=}"; prefix="--target=" ;;
+          *) continue ;;
+        esac
+        if [[ "$path" == /* ]]; then
+          ps_args[i]="$prefix$(LC_ALL=C.UTF-8 cygpath -w -- "$path")"
+        fi
+      done
+      ;;
+  esac
+
+  # 只向原生 PowerShell 传 ASCII，避免代码页截断路径，并保留参数边界和空字符串；
+  # 显式透传 $LASTEXITCODE，兼容 Windows PowerShell 5.1 下 -Command 吞脚本 exit 码的问题。
+  payload="$(printf '%s\0' "${ps_args[@]}" | base64 | tr -d '\r\n')"
+  MSYS2_ARG_CONV_EXCL='*' exec "$ps_cmd" -NoProfile -ExecutionPolicy Bypass -Command \
+    "\$global:LASTEXITCODE = 0; \
+     \$parts = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$payload')).Split([char]0); \
+     \$cliArgs = @(); if (\$parts.Length -gt 2) { \$cliArgs = \$parts[1..(\$parts.Length - 2)] }; \
+     & \$parts[0] @cliArgs; \
+     if (\$null -ne \$LASTEXITCODE -and \$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }; \
+     if (-not \$?) { exit 1 }; \
+     exit 0"
+}
+
 # 环境探测：Git Bash / MSYS / Cygwin 下切到 PowerShell 版
 case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW*|MSYS*|CYGWIN*)
@@ -56,14 +103,13 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
       ps_cmd="powershell.exe"
     fi
     if [ -n "$ps_cmd" ] && [ -f "$SCRIPT_DIR/fenix-selected-skills.ps1" ]; then
-      ps_script="$SCRIPT_DIR/fenix-selected-skills.ps1"
-      if command -v cygpath >/dev/null 2>&1; then
-        ps_script="$(cygpath -w "$ps_script")"
-      fi
-      exec "$ps_cmd" -NoProfile -ExecutionPolicy Bypass -File "$ps_script" "$@"
+      run_powershell "$ps_cmd" "$SCRIPT_DIR/fenix-selected-skills.ps1" "$@"
     fi
     ;;
 esac
+
+# macOS Bash 3.2 在不支持的 C.UTF-8 locale 下会把中文标点误并入变量名。
+export LC_ALL=C
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_B=$'\033[1m'; C_0=$'\033[0m'
@@ -130,7 +176,8 @@ require_data() {
     and all(.skills[];
       type == "object"
       and (.name | s) and (.type | s) and (.repo | s) and (.path | s)
-      and (.version | s) and (.version_kind | s) and (.description | s))
+      and (.version | s) and (.version_kind | s) and (.description | s)
+      and (.skill_name | s))
   ' "$DATA_FILE" >/dev/null 2>&1 \
     || die "名单文件结构错误：$DATA_FILE（skills 必须是对象数组，字段必须是字符串）"
 }
@@ -856,7 +903,7 @@ cmd_update() {
 
 cmd_sync() {
   local force=0 dry=0 failed=0 succeeded=0 n repo path ver kind latest new_kind new_ver target sname inst old_kind old_ver fields missing_md original
-  local source old_repo old_path source_changed=0 seen_names="|"
+  local source old_repo old_path skill_name source_changed=0 seen_names="|"
   local names=() unique_names=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -892,9 +939,10 @@ cmd_sync() {
     original="$(jq -c --arg n "$n" '.skills[] | select(.name == $n)' "$DATA_FILE")"
     fields="$(jq -r --arg n "$n" '.skills[] | select(.name == $n)
       | [(.repo // ""), (if (.path // "") == "" then "." else .path end),
-         (.version // ""), (.version_kind // "")]
+         (.version // ""), (.version_kind // ""), (.skill_name // "")]
       | map(tostring | gsub("[\u001f\n\r]"; "\\n")) | join("\u001f")' "$DATA_FILE")"
-    IFS="$IFS_SEP" read -r repo path ver kind <<< "$fields"
+    IFS="$IFS_SEP" read -r repo path ver kind skill_name <<< "$fields"
+    skill_name="${skill_name:-$n}"
     path="$(normalize_skill_path "$path")"
     if ! latest="$(resolve_version_cached "$repo")"; then
       warn "$n：查询 $repo 失败，跳过"
@@ -938,8 +986,8 @@ cmd_sync() {
       missing_md=1
     fi
     sname="$(read_skill_name "$target/SKILL.md")"
-    if [ -n "$sname" ] && [ "$sname" != "$n" ]; then
-      warn "$n：目录名与 SKILL.md 的 name（$sname）不一致"
+    if [ -n "$sname" ] && [ "$sname" != "$skill_name" ]; then
+      warn "$n：SKILL.md 的 name（$sname）与预期名称（$skill_name）不一致"
     fi
 
     if inst="$(installed_version "$n")"; then
@@ -1119,7 +1167,7 @@ network_check() {
 }
 
 cmd_check() {
-  local network=0 a errors=0 net_fail=0 name type repo path ver kind dups net_note=""
+  local network=0 a errors=0 net_fail=0 name type repo path ver kind skill_name dups net_note=""
   for a in "$@"; do
     case "$a" in
       --network) network=1 ;;
@@ -1135,10 +1183,14 @@ cmd_check() {
     errors=$((errors + 1))
   fi
 
-  while IFS="$IFS_SEP" read -r name type repo path ver kind; do
+  while IFS="$IFS_SEP" read -r name type repo path ver kind skill_name; do
     path="$(normalize_skill_path "$path")"
     if ! [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
       err "名称不合法（需小写字母/数字/连字符）：$name"
+      errors=$((errors + 1))
+    fi
+    if [ -n "$skill_name" ] && ! [[ "$skill_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      err "$name：skill_name 不合法（只允许字母/数字/点/下划线/连字符，当前：$skill_name）"
       errors=$((errors + 1))
     fi
     if [ -z "$type" ]; then
@@ -1162,8 +1214,9 @@ cmd_check() {
       errors=$((errors + 1))
     fi
   done < <(jq -r '.skills[] | [(.name // ""), (.type // ""), (.repo // ""),
-      (if (.path // "") == "" then "." else .path end), (.version // ""), (.version_kind // "")]
-    | map(tostring | gsub("[\u001f\n\r]"; "\\n")) | join("\u001f")' "$DATA_FILE")
+      (if (.path // "") == "" then "." else .path end), (.version // ""), (.version_kind // ""),
+      (.skill_name // "")]
+    | map(tostring | gsub("[\u0000\u001f\n\r]"; "\\n")) | join("\u001f")' "$DATA_FILE")
 
   if [ "$network" = "1" ]; then
     need_curl

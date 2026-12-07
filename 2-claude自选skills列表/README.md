@@ -94,7 +94,7 @@ Each target keeps its own state file, so a user-level and a project-level instal
 
 The two scripts are ports of each other with identical commands and flags, and they hand work to the right one automatically:
 
-- `fenix-selected-skills.sh` under Git Bash / MSYS / Cygwin re-executes `fenix-selected-skills.ps1`, preferring `pwsh.exe` over `powershell.exe` and converting the script path with `cygpath -w` when available.
+- Under Git Bash, MSYS and Cygwin, `fenix-selected-skills.sh` runs the PowerShell installer, preferring `pwsh.exe` over `powershell.exe`. It converts POSIX script and absolute `--target` paths with `cygpath` and passes Unicode arguments intact.
 - `fenix-selected-skills.ps1` outside Windows hands over to `fenix-selected-skills.sh` when `bash` is available.
 
 So the same command line works in any shell on any of the supported systems.
@@ -110,6 +110,8 @@ So the same command line works in any shell on any of the supported systems.
 Names must be lowercase letters, digits and hyphens. `repo` must be `owner/name`. `path` is relative to the repository root, uses forward slashes, and may not contain a `..` path component, backslashes, an absolute path or a drive prefix.
 
 ## JSON shape
+
+When an upstream `SKILL.md` declares a `name` different from the local directory, set the optional `skill_name` field to the upstream name. `sync` uses it when checking the installed `SKILL.md`, while `name` still selects the entry and names its installation directory.
 
 ```json
 {
@@ -250,7 +252,7 @@ Windows 下：
 
 两个脚本的命令与参数完全一致，并会自动转交：
 
-- Git Bash / MSYS / Cygwin 下运行 `fenix-selected-skills.sh` 会自动改跑 `fenix-selected-skills.ps1`，优先 `pwsh.exe`、回退 `powershell.exe`，并在可用时用 `cygpath -w` 转换脚本路径；
+- Git Bash、MSYS 和 Cygwin 下，`fenix-selected-skills.sh` 会启动 PowerShell 安装器，优先使用 `pwsh.exe`，其次使用 `powershell.exe`。脚本和 `--target` 的 POSIX 绝对路径由 `cygpath` 转换，中文等 Unicode 参数会完整传递。
 - 非 Windows 环境运行 `fenix-selected-skills.ps1`，若找到 `bash` 会自动改跑 `fenix-selected-skills.sh`。
 
 所以同一条命令在任意受支持系统的任意 shell 里都能直接使用。
@@ -266,6 +268,8 @@ Windows 下：
 名称只允许小写字母、数字与连字符；`repo` 必须是 `owner/name`；`path` 必须相对仓库根目录并使用正斜杠，不能包含 `..` 路径段、反斜杠、绝对路径或盘符。
 
 ## JSON 结构
+
+上游 `SKILL.md` 声明的 `name` 与本地目录名不同时，可用可选字段 `skill_name` 指定上游名称。`sync` 用该字段检查已安装的 `SKILL.md`，名单条目和安装目录仍由 `name` 标识。
 
 ```json
 {
