@@ -46,10 +46,10 @@ On Windows:
 
 | Command | What it does |
 | --- | --- |
-| `sync [names...] [--dry-run] [--force] [--target ...]` | Reconcile the target directory with the list. Installs what is missing, updates what is stale, adopts identical unmanaged copies, and replaces differing unmanaged copies only with `--force` (after backup). Writes versions to the JSON and generated Markdown; `--dry-run` writes nothing. |
-| `install [names...] [--force] [--target ...]` | Install the version pinned in the JSON. Skips directories this tool did not create unless `--force` is given. |
-| `update [names...] [--target ...]` | Query GitHub, reinstall managed skills that have a newer version or whose directory is missing, and write versions to the JSON and generated Markdown. Defaults to everything recorded in the state file. |
-| `status [--target ...]` | Without network access, compare installed versions with the versions recorded in the JSON. Distinguishes missing directories from unmanaged ones. |
+| `sync [names...] [--dry-run] [--force] [--target ...]` | Reconcile the target directory with the list. Installs what is missing, updates what is stale (including a broken `SKILL.md` or a changed repo/path), adopts unmanaged copies whose whole directory matches the latest version, and replaces differing unmanaged copies only with `--force` (after backup). Rebuilds a lost central record when the directory still carries a valid marker. Writes versions to the JSON and generated Markdown; `--dry-run` writes nothing. |
+| `install [names...] [--force] [--target ...]` | Install the version pinned in the JSON. Skips existing content this tool cannot prove it created unless `--force` is given; `--force` backs such content up first. |
+| `update [names...] [--target ...]` | Query GitHub, reinstall managed skills that have a newer version, a changed source, a broken `SKILL.md` or a missing directory, and write versions to the JSON and generated Markdown. By default, processes listed skills with a central record or a valid directory marker. Skips unregistered directories and entries outside the list. |
+| `status [--target ...]` | Without network access, compare installed versions with the versions recorded in the JSON. States: `已最新` up to date, `可更新` update available, `来源变化` repo/path changed, `入口损坏` `SKILL.md` missing, `待验证` central record without a valid marker, `记录缺失` valid marker without a central record, `记录冲突` the two records disagree, `路径冲突` path occupied by a file or link, `未托管` unmanaged, `未安装` not installed. |
 | `list` | Print the list as a table. |
 | `render` | Regenerate `fenix-selected-skills.md`. |
 | `refresh [names...]` | Query GitHub and write the current versions back into the JSON. Defaults to all entries. |
@@ -80,15 +80,17 @@ Each target keeps its own state file, so a user-level and a project-level instal
 
 1. The skill's `path` in its repository is sparse-checked-out with `git clone --depth 1 --filter=blob:none --sparse`, so only that sub-directory is transferred. Root-level skills (`path` empty or `.`) fall back to a shallow clone of the whole repository, and the script says so.
 2. Downloading and validation happen in a staging directory on the target filesystem. The old directory is moved aside only after the staged copy contains `SKILL.md`. If replacement or state writing fails, the tool tries to restore the old directory. If restoration also fails, it keeps the backup and prints its path for manual recovery.
-3. Directories installed by this tool are recognised by the state file or a local `.skill-manager.json` marker. For an existing directory adopted by `sync`, the central state entry is required: a leftover adoption marker alone cannot authorize replacement.
-4. A same-named directory that this tool did not create is left untouched unless `--force` is passed. `sync` backs it up to `<target>/.backups/<name>-<timestamp>` before replacing it; it is adopted without a copy when its `SKILL.md` is byte-identical to the remote one. `install --force` replaces it without a backup, so prefer `sync --force` when you want one.
+3. An installation marker must contain a valid repository, path, and Git version. Before updating a directory with only a central record, the tool checks its files against that record. If only a marker remains or the two records disagree, the tool checks the version in the marker before replacing the directory or repairing its record.
+4. `sync` adopts an existing directory when its files match the latest version and the marker path is available. Comparison treats LF and CRLF as equivalent in UTF-8 text and skips regenerable OS and cache files. It checks binary bytes and link targets. Replacing unverified content requires `--force` and a backup in `<target>/.backups/`.
+5. A file or directory link occupying a skill path is protected. `sync --force` moves just that entry into the backup directory before reinstalling.
+6. The state file must contain a single JSON object. If validation fails, the tool preserves the original file and aborts the write.
 
 ## State files
 
 | Path | Contents |
 | --- | --- |
 | `<target>/.skills-manager.json` | Per-target record: repo, path, version, version kind, install time for each managed skill |
-| `<target>/<name>/.skill-manager.json` | Same record inside the skill directory, used to recognise the directory as managed |
+| `<target>/<name>/.skill-manager.json` | Same record inside the skill directory. Only a complete marker that is not an adoption still in progress proves the directory was installed by this tool |
 
 ## Platform support
 
@@ -138,7 +140,7 @@ When an upstream `SKILL.md` declares a `name` different from the local directory
 - The list contains 46 entries across eight categories; the Markdown table is sorted by a fixed category order, then by name.
 - The Bash implementation requires `jq` for every command except `help` and `env`; the PowerShell implementation uses built-in JSON cmdlets and does not require `jq`.
 - `check --network` reads only `SKILL.md` files, with a fallback from `raw.githubusercontent.com` to the GitHub API, so a blocked raw host does not fail the run.
-- Git operations retry on transient network errors. A failing entry during a batch run is reported without preventing later entries; `install`, `sync`, and `update` return non-zero if an installation fails, and the latter two restore the failed entry's original JSON version record. A changed repo or normalized path triggers reinstall even when the version is unchanged.
+- Git operations retry on transient network errors. A failing entry during a batch run is reported without preventing later entries; `install`, `sync`, and `update` return non-zero if an installation fails, and the latter two restore the failed entry's original JSON version record. A changed repo or normalized path, or a missing `SKILL.md`, triggers reinstall even when the version is unchanged.
 - Git always runs non-interactively (`GIT_TERMINAL_PROMPT=0`): a private or missing repository fails fast instead of waiting at a username/password prompt.
 - Repository paths are normalized (`./skills/x/`, `skills//x`, `skills/x/.` all become `skills/x`); absolute paths and `..` are rejected, and a malformed `skills` array (non-object entries) fails every command with a clear error.
 
@@ -204,10 +206,10 @@ Windows 下：
 
 | 命令 | 作用 |
 | --- | --- |
-| `sync [名称...] [--dry-run] [--force] [--target ...]` | 把目标目录对齐到名单：缺的装、旧的更新、内容一致的非托管目录直接纳入管理；内容不同的非托管目录只有加 `--force` 才备份替换。版本会写回 JSON 和生成的 Markdown，`--dry-run` 不写任何文件。 |
-| `install [名称...] [--force] [--target ...]` | 按 JSON 中锁定的版本安装；非本工具创建的同名目录默认跳过，`--force` 才覆盖。 |
-| `update [名称...] [--target ...]` | 查询 GitHub，重装已托管且有新版本或目录缺失的技能，并把版本写回 JSON 和生成的 Markdown；默认处理状态文件中的全部条目。 |
-| `status [--target ...]` | 不联网，逐条比较已安装版本与 JSON 名单记录版本；区分目录缺失与非托管目录。 |
+| `sync [名称...] [--dry-run] [--force] [--target ...]` | 把目标目录对齐到名单：缺的装、旧的更新（含 SKILL.md 损坏或 repo/path 变化）；整个目录与最新版一致的非托管目录直接纳入管理，内容不同的只有加 `--force` 才备份替换。目录内仍有有效安装标记而中心记录丢失时，核对内容后补回记录。版本会写回 JSON 和生成的 Markdown，`--dry-run` 不写任何文件。 |
+| `install [名称...] [--force] [--target ...]` | 按 JSON 中锁定的版本安装；无法确认是本工具创建的既有内容默认跳过，`--force` 才覆盖，且覆盖前会先备份。 |
+| `update [名称...] [--target ...]` | 查询 GitHub，重装有新版本、来源变化、SKILL.md 损坏或目录缺失的已托管技能，并把版本写回 JSON 和生成的 Markdown；默认处理名单内有中心记录或有效安装标记的技能，跳过未登记的目录和名单外的记录。 |
+| `status [--target ...]` | 不联网，逐条比较已安装版本与 JSON 名单记录版本。状态：`已最新`、`可更新`、`来源变化`（repo/path 变化）、`入口损坏`（缺 SKILL.md）、`待验证`（有中心记录但目录内无有效标记）、`记录缺失`（只有安装标记）、`记录冲突`（中心记录和目录标记不一致）、`路径冲突`（被文件或链接占用）、`未托管`、`未安装`。 |
 | `list` | 以表格打印名单。 |
 | `render` | 重新生成 `fenix-selected-skills.md`。 |
 | `refresh [名称...]` | 查询 GitHub 并把当前版本写回 JSON，默认处理全部条目。 |
@@ -238,15 +240,17 @@ Windows 下：
 
 1. 用 `git clone --depth 1 --filter=blob:none --sparse` 只取仓库中 `path` 指向的子目录；只有 `path` 为空或 `.`（技能在仓库根目录）时才退回整仓浅克隆，并会给出提示。
 2. 先在目标文件系统的暂存目录中下载并校验；暂存内容包含 `SKILL.md` 后才移开旧目录。替换或状态写入失败时尝试恢复旧目录；如果恢复也失败，会保留备份并打印路径，供手动恢复。
-3. 本工具安装的目录可通过状态文件或目录内的 `.skill-manager.json` 标记识别。对 `sync` 收编的既有目录，以中心状态条目为准；只有收编标记而没有中心状态，不会授权替换本地目录。
-4. 非本工具创建的同名目录默认不动，加 `--force` 才处理：`sync` 会先备份到 `<目标目录>/.backups/<名称>-<时间>` 再替换；若其 `SKILL.md` 与远端逐字节一致，则直接纳入管理、不产生备份。`install --force` 不做备份直接替换，需要备份请用 `sync --force`。
+3. 安装标记的仓库、路径和 Git 版本须有效。只有中心记录时，更新前按中心记录核对文件。只有安装标记或两份记录冲突时，按安装标记核对文件，再决定是否重装或修复记录。
+4. 整个目录和最新版一致且标记路径可用时，`sync` 可直接收编。比较时接受 UTF-8 文本的 LF 与 CRLF 差异，跳过可再生的系统文件和缓存，并核对二进制字节和符号链接目标。替换未经验证的内容须加 `--force`，原内容会先移入 `<目标目录>/.backups/`。
+5. 技能路径被文件或目录链接占用时，`sync --force` 会先把占位文件或链接本身移入备份，再安装技能。
+6. 中心状态文件必须包含单个 JSON 对象。校验失败会保留原文件并中止写入。
 
 ## 状态文件
 
 | 路径 | 内容 |
 | --- | --- |
 | `<目标目录>/.skills-manager.json` | 每个目标目录一份：各技能的 repo、path、版本、版本类型与安装时间 |
-| `<目标目录>/<名称>/.skill-manager.json` | 同一份记录的副本，用于识别该目录是否由本工具管理 |
+| `<目标目录>/<名称>/.skill-manager.json` | 同一份记录的副本；只有字段完整、且不处于收编中途的标记才能证明该目录由本工具安装 |
 
 ## 跨平台
 
@@ -296,7 +300,7 @@ Windows 下：
 - 目前共 46 项、8 个分类；Markdown 表格按固定的分类顺序排序，同类别内按名称排序。
 - Bash 版除 `help` 与 `env` 外都依赖 `jq`；PowerShell 版使用内置 JSON 命令，不依赖 `jq`。
 - `check --network` 只读取各技能的 `SKILL.md`，在 `raw.githubusercontent.com` 不可达时会回退到 GitHub API，因此 raw 域名被阻断不会导致检查失败。
-- git 操作对偶发网络错误会重试；批量执行时单项失败会告警并继续处理后续条目。`install`、`sync`、`update` 在任一安装失败时返回非零，后两者还会恢复失败条目的原 JSON 版本记录。即使版本不变，仓库或规范化路径变化也会触发重装。
+- git 操作对偶发网络错误会重试；批量执行时单项失败会告警并继续处理后续条目。`install`、`sync`、`update` 在任一安装失败时返回非零，后两者还会恢复失败条目的原 JSON 版本记录。即使版本不变，仓库或规范化路径变化、SKILL.md 缺失也会触发重装。
 - git 始终非交互执行（`GIT_TERMINAL_PROMPT=0`）：仓库私有或不存在时立即报错，不会卡在账号密码提示。
 - 仓库路径会自动归一化（`./skills/x/`、`skills//x`、`skills/x/.` 都按 `skills/x` 处理）；绝对路径与 `..` 会被拒绝，`skills` 数组里出现非对象条目时所有命令都会明确报错。
 

@@ -11,7 +11,7 @@
 #   install [名称...] [--force] [--target ...]
 #                            按名单当前版本安装；默认跳过非托管同名目录
 #   update [名称...] [--target ...]
-#                            已安装技能有新版则重装（默认所有已安装项）
+#                            已安装技能有新版则重装（默认处理中心记录中在名单内的已安装项）
 #   status [--target ...]    查看安装状态与名单记录版本（不联网）
 #   env                      打印平台、依赖与目标目录
 #   check [--network]        校验 fenix-selected-skills.json（--network 额外验证仓库路径可访问）
@@ -118,14 +118,14 @@ else
 fi
 
 TMP_ROOT=""
-TMP_FILE=""
+CMP_TMP=""
 VER_CACHE=""
 cleanup() {
   if [ -n "$TMP_ROOT" ] && [ -d "$TMP_ROOT" ]; then
     rm -rf "$TMP_ROOT"
   fi
-  if [ -n "$TMP_FILE" ] && [ -f "$TMP_FILE" ]; then
-    rm -f "$TMP_FILE"
+  if [ -n "$CMP_TMP" ] && [ -d "$CMP_TMP" ]; then
+    rm -rf "$CMP_TMP"
   fi
   if [ -n "$VER_CACHE" ] && [ -f "$VER_CACHE" ]; then
     rm -f "$VER_CACHE"
@@ -290,50 +290,59 @@ normalize_skill_path() {
   printf '%s' "$p"
 }
 
-is_managed() {
-  local name="$1"
-  if [ -f "$STATE_FILE" ] && jq -e --arg n "$name" '.skills[$n] != null' "$STATE_FILE" >/dev/null 2>&1; then
-    return 0
-  fi
-  has_install_marker "$name"
+read_state() {
+  [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 1
+  jq -ces 'if length == 1 and (.[0] | type == "object" and (.skills == null or (.skills | type == "object")))
+           then .[0] else error("invalid state") end' "$STATE_FILE" 2>/dev/null
 }
 
-has_install_marker() {
-  local marker="$SKILLS_DIR/$1/.skill-manager.json"
-  [ -f "$marker" ] && jq -e 'type == "object" and .adoption_pending != true' "$marker" >/dev/null 2>&1
+valid_record() {
+  local repo="$1" path="$2" ver="$3" kind="$4"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && valid_skill_path "$path" || return 1
+  case "$kind" in
+    commit) [[ "$ver" =~ ^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$ ]] ;;
+    tag) [[ "$ver" =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*$ && "$ver" != *..* && "$ver" != *.lock && "$ver" != *. ]] ;;
+    *) return 1 ;;
+  esac
 }
 
-installed_version() {
-  # 输出 "kind<US>version"（US = \x1f）；目录不存在、未安装或无法判定时返回 1
+state_entry() {
+  # 输出中心状态文件中该技能的记录 "repo<US>path<US>version<US>kind"（US = \x1f）；
+  # 没有记录或状态文件无法读取时返回 1。
   local name="$1"
-  [ -d "$SKILLS_DIR/$name" ] || return 1
-  if [ -f "$STATE_FILE" ] && jq -e --arg n "$name" '.skills[$n] != null' "$STATE_FILE" >/dev/null 2>&1; then
-    jq -r --arg n "$name" '.skills[$n]
-      | [(.version_kind // ""), (.version // "")] | join("\u001f")' "$STATE_FILE"
-    return 0
-  fi
-  if has_install_marker "$name"; then
-    jq -r '[(.version_kind // ""), (.version // "")] | join("\u001f")' \
-      "$SKILLS_DIR/$name/.skill-manager.json" 2>/dev/null || return 1
-    return 0
-  fi
-  return 1
+  read_state | jq -er --arg n "$name" '
+    (.skills // {}) |
+    if type == "object" and has($n) and .[$n] != null then
+      [.[$n].repo, .[$n].path, .[$n].version, .[$n].version_kind]
+      | map(. // "" | tostring | gsub("[\u001f\n\r]"; "\\n")) | join("\u001f")
+    else error("no record") end' 2>/dev/null
 }
 
-installed_source() {
-  local name="$1"
-  [ -d "$SKILLS_DIR/$name" ] || return 1
-  if [ -f "$STATE_FILE" ] && jq -e --arg n "$name" '.skills[$n] != null' "$STATE_FILE" >/dev/null 2>&1; then
-    jq -r --arg n "$name" '.skills[$n]
-      | [(.repo // ""), (.path // "")] | map(tostring) | join("\u001f")' "$STATE_FILE"
-    return 0
-  fi
-  if has_install_marker "$name"; then
-    jq -r '[(.repo // ""), (.path // "")] | map(tostring) | join("\u001f")' \
-      "$SKILLS_DIR/$name/.skill-manager.json" 2>/dev/null || return 1
-    return 0
-  fi
-  return 1
+marker_entry() {
+  local target="$SKILLS_DIR/$1" marker="$SKILLS_DIR/$1/.skill-manager.json"
+  local fields repo path ver kind
+  [ -d "$target" ] && [ ! -L "$target" ] && [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+  fields="$(jq -ers '
+    if length == 1 then .[0] else error("invalid marker") end |
+    if type == "object" and (.adoption_pending == null or .adoption_pending == false)
+       and ([.repo, .path, .version, .version_kind] | all(type == "string" and (test("[\u0000-\u001f]") | not)))
+    then [.repo, .path, .version, .version_kind] | join("\u001f")
+    else error("invalid marker") end' "$marker" 2>/dev/null)" || return 1
+  IFS="$IFS_SEP" read -r repo path ver kind <<< "$fields"
+  path="$(normalize_skill_path "$path")"
+  valid_record "$repo" "$path" "$ver" "$kind" || return 1
+  printf '%s\x1f%s\x1f%s\x1f%s' "$repo" "$path" "$ver" "$kind"
+}
+
+records_equal() {
+  local repo path ver kind
+  IFS="$IFS_SEP" read -r repo path ver kind <<< "$1"
+  [ "$(printf '%s\x1f%s\x1f%s\x1f%s' "$repo" "$(normalize_skill_path "$path")" "$ver" "$kind")" = "$2" ]
+}
+
+is_registered() {
+  # 已登记：中心状态有记录，或目录内有有效安装标记
+  state_entry "$1" >/dev/null 2>&1 || marker_entry "$1" >/dev/null 2>&1
 }
 
 read_skill_name() {
@@ -499,20 +508,22 @@ touch_updated_at() {
 
 save_state_entry() {
   # save_state_entry <name> <repo> <path> <ver> <kind> <installed_at>
-  local name="$1" repo="$2" path="$3" ver="$4" kind="$5" now="$6" tmp input=/dev/null
+  # 状态文件已存在却无法解析时中止写入并保留原文件：损坏的文件不能当成首次安装覆盖掉（BUG-055）。
+  local name="$1" repo="$2" path="$3" ver="$4" kind="$5" now="$6" tmp state='{}'
   mkdir -p "$(dirname "$STATE_FILE")" || return 1
   if [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
-    [ -f "$STATE_FILE" ] || return 1
-    input="$STATE_FILE"
+    if ! state="$(read_state)"; then
+      err "中心状态文件无法解析或结构异常，已保留原文件：$STATE_FILE"
+      return 1
+    fi
   fi
   tmp="$(mktemp "$STATE_FILE.tmp.XXXXXX")" || return 1
-  if jq -es --arg n "$name" --arg r "$repo" --arg p "$path" --arg v "$ver" \
+  if jq -n --argjson state "$state" --arg n "$name" --arg r "$repo" --arg p "$path" --arg v "$ver" \
      --arg k "$kind" --arg t "$now" '
-    (.[0] // {}) |
-    .skills = (.skills // {}) | .skills[$n] = {
+    $state | .skills = (.skills // {}) | .skills[$n] = {
       repo: $r, path: $p, version: $v, version_kind: $k, installed_at: $t
     }
-  ' "$input" > "$tmp" && mv "$tmp" "$STATE_FILE"; then
+  ' > "$tmp" && mv "$tmp" "$STATE_FILE"; then
     return 0
   fi
   rm -f "$tmp"
@@ -535,11 +546,18 @@ write_marker() {
   return 1
 }
 
+marker_available_for_adoption() {
+  local marker="$1/.skill-manager.json"
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ -f "$marker" ] && [ ! -L "$marker" ] &&
+      jq -es 'length == 1 and (.[0] | type == "object" and .adoption_pending == true)' "$marker" >/dev/null 2>&1
+  fi
+}
+
 adopt_skill() {
   local name="$1" target="$2" repo="$3" path="$4" ver="$5" kind="$6" now="$7"
   local marker="$target/.skill-manager.json"
-  if { [ -e "$marker" ] || [ -L "$marker" ]; } &&
-     ! { [ -f "$marker" ] && [ ! -L "$marker" ] && jq -e '.adoption_pending == true' "$marker" >/dev/null 2>&1; }; then
+  if ! marker_available_for_adoption "$target"; then
     err "$name：收编标记路径已被占用（$marker）"
     return 1
   fi
@@ -552,6 +570,9 @@ adopt_skill() {
     rm -f "$marker" || err "$name：无法撤销新建标记，请检查 $marker"
     return 1
   fi
+  # 中心记录落盘后，把收编中的标记升级为普通安装标记：目录内容已逐文件核对过，与安装产物等同。
+  # 升级失败不影响收编结果（以中心记录为准），下次 sync 会重新核对并补写。
+  write_marker "$target" "$repo" "$path" "$ver" "$kind" "$now" || true
 }
 
 rollback_install() {
@@ -563,31 +584,6 @@ rollback_install() {
     fi
   fi
   rm -rf "$tmp"
-}
-
-fetch_skill_md() {
-  # fetch_skill_md <repo> <version> <path> <outfile>
-  # 只抓单个 SKILL.md：先 raw，失败后走 GitHub API
-  local repo="$1" ver="$2" path="$3" out="$4" api_path
-  if [ -n "$path" ] && [ "$path" != "." ]; then
-    api_path="$path/SKILL.md"
-  else
-    api_path="SKILL.md"
-  fi
-  if curl -fsS --retry 2 --retry-delay 1 --connect-timeout 5 --max-time 15 -o "$out" \
-    "https://raw.githubusercontent.com/$repo/$ver/$api_path" 2>/dev/null; then
-    return 0
-  fi
-  if command -v gh >/dev/null 2>&1 && gh api "repos/$repo/contents/$api_path?ref=$ver" \
-    -H "Accept: application/vnd.github.raw" > "$out" 2>/dev/null; then
-    [ -s "$out" ] && return 0
-  fi
-  if curl -fsS --retry 2 --retry-delay 1 --connect-timeout 5 --max-time 15 \
-    -H "Accept: application/vnd.github.raw" \
-    -o "$out" "https://api.github.com/repos/$repo/contents/$api_path?ref=$ver" 2>/dev/null; then
-    return 0
-  fi
-  return 1
 }
 
 fetch_repo() {
@@ -629,9 +625,102 @@ fetch_repo() {
   fi
 }
 
+tree_entries() {
+  # tree_entries <目录> <是否跳过 .git>
+  # 以 NUL 分隔列出目录树里的叶子条目（文件与符号链接，路径以 ./ 开头），不含目录本身：
+  # 目录由它下面的文件决定，只装着垃圾文件的目录不算差异（git 本身也不跟踪空目录）。
+  # 忽略安装标记与系统/缓存垃圾文件（.DS_Store、__pycache__、.pytest_cache 等，都是可再生内容）；
+  # 远端检出目录另外忽略 .git。目录无法进入时不输出。
+  local skip_git="$2"
+  local junk=(-name .skill-manager.json -o -name .DS_Store -o -name Thumbs.db -o -name desktop.ini
+    -o -name __pycache__ -o -name '*.pyc' -o -name .pytest_cache -o -name .ruff_cache -o -name .mypy_cache)
+  cd "$1" 2>/dev/null || return 1
+  if [ "$skip_git" = "1" ]; then
+    find . -mindepth 1 \( -name .git -o "${junk[@]}" \) -prune -o ! -type d -print0 2>/dev/null
+  else
+    find . -mindepth 1 \( "${junk[@]}" \) -prune -o ! -type d -print0 2>/dev/null
+  fi
+}
+
+tree_count() {
+  local count
+  count="$( ( tree_entries "$1" "$2" ) | tr -cd '\000' | wc -c | tr -d '[:space:]' )" || return 1
+  [ -n "$count" ] || return 1
+  printf '%s' "$count"
+}
+
+files_equal() {
+  # Unix 上执行权限也是技能的一部分。仅对文本容许 CRLF 与 LF 的差异。
+  local mode_a mode_b file
+  case "$OSTYPE" in
+    darwin*|*bsd*)
+      mode_a="$(stat -f '%Lp' "$1")" && mode_b="$(stat -f '%Lp' "$2")" || return 1 ;;
+    *)
+      mode_a="$(stat -c '%a' "$1")" && mode_b="$(stat -c '%a' "$2")" || return 1 ;;
+  esac
+  [ "$((8#$mode_a & 0111))" = "$((8#$mode_b & 0111))" ] || return 1
+  cmp -s "$1" "$2" && return 0
+  for file in "$@"; do
+    (LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' < "$file" | cmp -s "$file" -) || return 1
+    iconv -f UTF-8 -t UTF-8 "$file" >/dev/null 2>&1 || return 1
+  done
+  git diff --no-index --quiet --no-ext-diff --no-textconv --ignore-cr-at-eol -- "$1" "$2"
+}
+
+trees_equal() {
+  # trees_equal <远端目录> <本地目录>
+  # 逐条目比较两棵目录树的叶子条目（文件与符号链接）。两边条目数相同，且远端侧每个条目
+  # 在本地同名、同类型、内容一致，即视为相同；任何读取失败都按不同处理。
+  local a="$1" b="$2" ca cb rel target_a target_b
+  ca="$(tree_count "$a" 1)" || return 1
+  cb="$(tree_count "$b" 0)" || return 1
+  [ "$ca" = "$cb" ] || return 1
+  while IFS= read -r -d '' rel; do
+    [ -n "$rel" ] || continue
+    if [ -L "$a/$rel" ]; then
+      [ -L "$b/$rel" ] || return 1
+      # 保留链接目标末尾的换行，同时区分 readlink 失败与空输出。
+      target_a="$(readlink "$a/$rel" && printf '.')" || return 1
+      target_b="$(readlink "$b/$rel" && printf '.')" || return 1
+      [ "$target_a" = "$target_b" ] || return 1
+    elif [ -f "$a/$rel" ]; then
+      { [ -f "$b/$rel" ] && [ ! -L "$b/$rel" ]; } || return 1
+      files_equal "$a/$rel" "$b/$rel" || return 1
+    else
+      return 1
+    fi
+  done < <( tree_entries "$a" 1 )
+  return 0
+}
+
+verify_content() {
+  # verify_content <本地目录> <repo> <path> <ver> <kind>
+  # 把本地技能目录与指定版本的技能目录逐文件比较（不只看 SKILL.md）。
+  # 返回 0 = 一致，1 = 不一致，2 = 无法获取远端内容。
+  local target="$1" repo="$2" path="$3" ver="$4" kind="$5" src tmp rc=2
+  valid_record "$repo" "$path" "$ver" "$kind" || return 2
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/skill-verify.XXXXXX")" || return 2
+  CMP_TMP="$tmp"
+  if fetch_repo "$repo" "$ver" "$kind" "$tmp/repo" "$path"; then
+    src="$tmp/repo"
+    if [ "$path" != "." ]; then src="$tmp/repo/$path"; fi
+    if [ -f "$src/SKILL.md" ]; then
+      rc=1
+      if trees_equal "$src" "$target"; then rc=0; fi
+    fi
+  fi
+  rm -rf "$tmp"
+  CMP_TMP=""
+  return "$rc"
+}
+
 install_one() {
   local name="$1" force="$2" backup="${3:-0}"
-  local repo path ver kind target src tmp fields backup_dir old_dest now staged managed
+  # backup=1：即使目录内有有效安装标记也先备份。
+  # 目录内没有效安装标记的现有内容（非托管目录、被普通文件占用的路径等）
+  # 无法确认是本工具安装的，一律不直接丢弃：未加 --force 时跳过，加了先备份（BUG-053 / BUG-054）。
+  local repo path ver kind target src tmp fields backup_dir old_dest now staged verified=0
+  local marker record old_repo old_path old_ver old_kind
   if ! [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
     err "名称不合法：$name（只允许小写字母、数字、连字符）"
     return 1
@@ -663,10 +752,16 @@ install_one() {
   fi
 
   target="$SKILLS_DIR/$name"
-  managed=0
-  if is_managed "$name"; then managed=1; fi
-  if { [ -e "$target" ] || [ -L "$target" ]; } && [ "$managed" = "0" ] && [ "$force" != "1" ]; then
-    warn "$name：$target 已存在且不是本工具安装，跳过（--force 可覆盖）"
+  if marker="$(marker_entry "$name")"; then
+    if record="$(state_entry "$name")" && records_equal "$record" "$marker"; then
+      verified=1
+    elif [ "$backup" != "1" ]; then
+      IFS="$IFS_SEP" read -r old_repo old_path old_ver old_kind <<< "$marker"
+      if verify_content "$target" "$old_repo" "$old_path" "$old_ver" "$old_kind"; then verified=1; fi
+    fi
+  fi
+  if { [ -e "$target" ] || [ -L "$target" ]; } && [ "$verified" = "0" ] && [ "$force" != "1" ]; then
+    warn "$name：$target 已存在且无法确认是本工具安装，跳过（--force 可备份并覆盖）"
     return 0
   fi
 
@@ -723,12 +818,15 @@ install_one() {
   backup_dir=""
   TMP_ROOT=""
   if [ -e "$target" ] || [ -L "$target" ]; then
-    if [ "$managed" = "0" ] && [ "$backup" = "1" ]; then
+    if [ "$verified" = "0" ] || [ "$backup" = "1" ]; then
       backup_dir="$SKILLS_DIR/.backups/$name-$(date '+%Y%m%d-%H%M%S')-$$"
-      mkdir -p "$(dirname "$backup_dir")"
+      if ! mkdir -p "$(dirname "$backup_dir")"; then
+        err "$name：无法创建备份目录，安装已取消，原内容保持不变"
+        rm -rf "$tmp"
+        TMP_ROOT=""
+        return 1
+      fi
       old_dest="$backup_dir"
-    elif [ "$managed" = "0" ]; then
-      warn "$name：覆盖非本工具管理的目录 $target"
     fi
     if ! mv "$target" "$old_dest"; then
       err "$name：无法移走原目录，安装已取消"
@@ -755,6 +853,170 @@ install_one() {
   rm -rf "$tmp"
   TMP_ROOT=""
   ok "$name 已安装到 $target（$(fmt_ver "$kind" "$ver")）"
+}
+
+reconcile_dir() {
+  # reconcile_dir <名称> <最新 kind> <最新 version> <dry> <force>
+  # 处理已存在的技能目录。返回 0 = 已对齐或无需处理，1 = 失败，
+  # 3 = 现有内容无法确认是本工具安装且与最新版不同，已保护性跳过，
+  # 4 = 现有内容无法确认且无法联网校验，已跳过（sync 不算失败，update 算失败）。
+  # 调用前名单条目须已更新为最新版本；dry=1 时只报告，不改写任何文件。
+  local n="$1" new_kind="$2" new_ver="$3" dry="$4" force="$5"
+  local target="$SKILLS_DIR/$n" repo path skill_name fields
+  local rec="" marker="" rec_ok=0 old_repo old_path old_ver old_kind source_changed=0
+  local missing_md=0 sname rc v backup=0 reason
+
+  fields="$(jq -r --arg n "$n" '.skills[] | select(.name == $n)
+    | [(.repo // ""), (if (.path // "") == "" then "." else .path end), (.skill_name // "")]
+    | map(tostring | gsub("[\u001f\n\r]"; "\\n")) | join("\u001f")' "$DATA_FILE")"
+  IFS="$IFS_SEP" read -r repo path skill_name <<< "$fields"
+  skill_name="${skill_name:-$n}"
+  path="$(normalize_skill_path "$path")"
+  if ! valid_skill_path "$path" || ! [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    err "$n：repo 或 path 不合法（$repo/$path），未处理已有目录"
+    return 1
+  fi
+
+  if [ ! -f "$target/SKILL.md" ]; then
+    warn "$n：$target 缺少 SKILL.md，按待更新处理"
+    missing_md=1
+  fi
+  sname="$(read_skill_name "$target/SKILL.md")"
+  if [ -n "$sname" ] && [ "$sname" != "$skill_name" ]; then
+    warn "$n：SKILL.md 的 name（$sname）与预期名称（$skill_name）不一致"
+  fi
+
+  marker="$(marker_entry "$n")" || marker=""
+  if rec="$(state_entry "$n")"; then rec_ok=1; fi
+
+  if [ "$rec_ok" = "1" ] && [ -z "$marker" ] && marker_available_for_adoption "$target"; then
+    IFS="$IFS_SEP" read -r old_repo old_path old_ver old_kind <<< "$rec"
+    old_path="$(normalize_skill_path "$old_path")"
+    if verify_content "$target" "$old_repo" "$old_path" "$old_ver" "$old_kind"; then
+      if [ "$dry" = "1" ]; then
+        info "[dry-run] $n：目录内容与已记录版本（$(fmt_ver "$old_kind" "$old_ver")）一致，将补写安装标记"
+        marker="$(printf '%s\x1f%s\x1f%s\x1f%s' "$old_repo" "$old_path" "$old_ver" "$old_kind")"
+      elif write_marker "$target" "$old_repo" "$old_path" "$old_ver" "$old_kind" "$(date '+%Y-%m-%d %H:%M')"; then
+        marker="$(printf '%s\x1f%s\x1f%s\x1f%s' "$old_repo" "$old_path" "$old_ver" "$old_kind")"
+      else
+        warn "$n：无法补写安装标记（$target/.skill-manager.json），按未验证内容处理"
+      fi
+    fi
+  fi
+
+  if [ -n "$marker" ]; then
+    IFS="$IFS_SEP" read -r old_repo old_path old_ver old_kind <<< "$marker"
+    if [ "$rec_ok" = "0" ] || ! records_equal "$rec" "$marker"; then
+      # 只有目录标记，或两份记录冲突时，任何重装前都先核对标记对应的旧版本。
+      if verify_content "$target" "$old_repo" "$old_path" "$old_ver" "$old_kind"; then v=0; else v=$?; fi
+      if [ "$v" != "0" ]; then
+        warn "$n：中心记录缺失或冲突，且本地内容无法确认为标记版本（$(fmt_ver "$old_kind" "$old_ver")），未补回记录"
+        if [ "$force" != "1" ]; then
+          if [ "$v" = "2" ]; then return 1; fi
+          return 3
+        fi
+        backup=1
+      fi
+    fi
+    if [ "$old_repo" != "$repo" ] || [ "$old_path" != "$path" ]; then source_changed=1; fi
+    if [ "$backup" = "0" ] && [ "$old_ver" = "$new_ver" ] && [ "$old_kind" = "$new_kind" ] &&
+       [ "$missing_md" = "0" ] && [ "$source_changed" = "0" ]; then
+      if [ "$rec_ok" = "1" ] && records_equal "$rec" "$marker"; then
+        ok "$n 已是最新（$(fmt_ver "$new_kind" "$new_ver")）"
+      elif [ "$dry" = "1" ]; then
+        info "[dry-run] $n：内容与标记版本一致，将补回中心记录"
+      elif save_state_entry "$n" "$old_repo" "$old_path" "$old_ver" "$old_kind" "$(date '+%Y-%m-%d %H:%M')"; then
+        ok "$n 已是最新（$(fmt_ver "$new_kind" "$new_ver")），已补回中心记录"
+      else
+        err "$n：中心记录补写失败（$STATE_FILE）"
+        return 1
+      fi
+      return 0
+    fi
+    reason="$(fmt_ver "$old_kind" "$old_ver") → $(fmt_ver "$new_kind" "$new_ver")"
+    if [ "$source_changed" = "1" ]; then
+      reason="技能来源变化（$old_repo/$old_path → $repo/$path）"
+    elif [ "$missing_md" = "1" ]; then
+      reason="缺少有效 SKILL.md"
+    elif [ "$backup" = "1" ]; then
+      reason="本地内容与标记版本不一致"
+    fi
+    if [ "$dry" = "1" ]; then
+      if [ "$backup" = "1" ]; then
+        info "[dry-run] $n：$reason，将备份并更新"
+      else
+        info "[dry-run] $n：$reason，将重新安装"
+      fi
+      return 0
+    fi
+    info "$n：$reason，重新安装"
+    if install_one "$n" 1 "$backup"; then return 0; fi
+    return 1
+  fi
+
+  # 没有有效安装标记：按非托管目录处理。把整个技能目录与最新版逐文件比较，而不只看 SKILL.md（BUG-056），
+  # 避免把缺少配套文件或带有自有文件的目录登记成最新版、下次升级时无备份丢失。
+  if verify_content "$target" "$repo" "$path" "$new_ver" "$new_kind"; then v=0; else v=$?; fi
+  if [ "$v" = "0" ] && ! marker_available_for_adoption "$target"; then
+    if [ "$force" != "1" ]; then
+      err "$n：收编标记路径已被占用（$target/.skill-manager.json），用 --force 备份并更新"
+      return 1
+    fi
+    v=1
+  fi
+  if [ "$v" = "0" ]; then
+    if [ "$dry" = "1" ]; then
+      info "[dry-run] $n：内容与最新版一致，将纳入管理"
+      return 0
+    fi
+    if adopt_skill "$n" "$target" "$repo" "$path" "$new_ver" "$new_kind" "$(date '+%Y-%m-%d %H:%M')"; then
+      ok "$n 已存在且内容与最新版一致，纳入管理"
+      return 0
+    fi
+    return 1
+  fi
+  if [ "$v" = "2" ]; then
+    if [ "$force" != "1" ]; then
+      warn "$n：已存在但无法获取远端内容校验，跳过（--force 可备份并更新）"
+      return 4
+    fi
+    if [ "$dry" = "1" ]; then
+      info "[dry-run] $n：无法校验远端内容，将备份并更新"
+      return 0
+    fi
+    warn "$n：无法校验远端内容，按 --force 备份后更新"
+  else
+    if [ "$force" != "1" ]; then
+      if [ "$rec_ok" = "1" ]; then
+        warn "$n：目录内容与中心记录版本（$(fmt_ver "$old_kind" "$old_ver")）及最新版都不一致，无法确认是本工具安装，未覆盖（--force 可备份并更新）"
+      else
+        warn "$n：已存在但内容与最新版不同，跳过（--force 可备份并更新）"
+      fi
+      return 3
+    fi
+    if [ "$dry" = "1" ]; then
+      info "[dry-run] $n：已存在但内容不同，将备份并更新"
+      return 0
+    fi
+    info "$n：已存在但内容与最新版不同，备份后更新"
+  fi
+  if install_one "$n" 1 1; then return 0; fi
+  return 1
+}
+
+managed_names_json() {
+  # 输出 JSON 数组：中心状态文件里登记的名称 ∪ 目标目录内带有有效安装标记的技能目录名（排序去重）
+  local marker_file n
+  {
+    if [ -f "$STATE_FILE" ]; then
+      read_state | jq -r '(.skills // {}) | keys[]' 2>/dev/null || true
+    fi
+    for marker_file in "$SKILLS_DIR"/*/.skill-manager.json; do
+      [ -f "$marker_file" ] || continue
+      n="$(basename "$(dirname "$marker_file")")"
+      if marker_entry "$n" >/dev/null 2>&1; then printf '%s\n' "$n"; fi
+    done
+  } | jq -Rn '[inputs] | unique'
 }
 
 cmd_list() {
@@ -816,8 +1078,8 @@ cmd_install() {
 }
 
 cmd_update() {
-  local names=() n repo path latest new_kind new_ver old_ver old_kind inst source old_repo old_path original fields
-  local failed=0 succeeded=0 source_changed=0
+  local names=() n repo latest new_kind new_ver original target rc managed_json outside
+  local failed=0 succeeded=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) [ $# -ge 2 ] || die "--target 需要参数"; apply_target_arg "$2"; shift 2 ;;
@@ -827,10 +1089,28 @@ cmd_update() {
     esac
   done
   if [ ${#names[@]} -eq 0 ]; then
-    if [ -f "$STATE_FILE" ]; then
-      while IFS= read -r n; do names+=("$n"); done < <(jq -r '.skills | keys[]' "$STATE_FILE")
+    # 默认只处理「中心记录 ∪ 有效安装标记」与名单的交集；名单外的登记只提示，不算失败（BUG-057）
+    if [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
+      [ -f "$STATE_FILE" ] || die "中心状态文件不是普通文件，未做任何改动：$STATE_FILE"
+      read_state >/dev/null \
+        || die "中心状态文件无法解析，已保留原文件：$STATE_FILE（请修复或移走后重试）"
     fi
-    [ ${#names[@]} -gt 0 ] || die "还没有安装记录，先运行 ./fenix-selected-skills.sh sync 或 install"
+    managed_json="$(managed_names_json)"
+    while IFS= read -r n; do
+      if [ -n "$n" ]; then names+=("$n"); fi
+    done <<< "$(jq -r --argjson m "$managed_json" \
+      '[.skills[].name] as $L | $m[] | select(. as $x | $L | index($x))' "$DATA_FILE")"
+    outside="$(jq -r --argjson m "$managed_json" \
+      '[.skills[].name] as $L | [$m[] | select(. as $x | ($L | index($x)) | not)] | join(" ")' "$DATA_FILE")"
+    if [ -n "$outside" ]; then
+      info "中心记录里以下技能不在名单中，跳过（默认 update 只处理名单内技能）：$outside"
+    fi
+    if [ ${#names[@]} -eq 0 ]; then
+      if [ "$managed_json" = "[]" ]; then
+        die "还没有安装记录，先运行 ./fenix-selected-skills.sh sync 或 install"
+      fi
+      die "中心记录里的技能都不在名单中，没有可更新的项"
+    fi
   fi
   start_cache
   for n in "${names[@]}"; do
@@ -839,11 +1119,11 @@ cmd_update() {
       failed=1
       continue
     fi
-    original="$(jq -c --arg n "$n" '.skills[] | select(.name == $n)' "$DATA_FILE")"
-    fields="$(jq -r --arg n "$n" '.skills[] | select(.name == $n)
-      | [(.repo // ""), (.path // "")] | map(tostring) | join("\u001f")' "$DATA_FILE")"
-    IFS="$IFS_SEP" read -r repo path <<< "$fields"
-    path="$(normalize_skill_path "$path")"
+    if ! is_registered "$n"; then
+      warn "$n 尚未安装或没有版本记录，跳过（用 sync）"
+      continue
+    fi
+    repo="$(jq -r --arg n "$n" '.skills[] | select(.name == $n) | .repo' "$DATA_FILE")"
     if ! latest="$(resolve_version_cached "$repo")"; then
       warn "$n：查询 $repo 失败，跳过"
       failed=1
@@ -851,48 +1131,41 @@ cmd_update() {
     fi
     new_kind="${latest%%$'\t'*}"
     new_ver="${latest#*$'\t'}"
-    if [ ! -d "$SKILLS_DIR/$n" ] && is_managed "$n"; then
+    target="$SKILLS_DIR/$n"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      original="$(jq -c --arg n "$n" '.skills[] | select(.name == $n)' "$DATA_FILE")"
       update_entry_version "$n" "$new_ver" "$new_kind" "$(date '+%Y-%m-%d %H:%M')"
       info "$n：技能目录缺失，按最新版重新安装"
-      if ! install_one "$n" 1; then
+      if install_one "$n" 1; then
+        succeeded=1
+      else
         restore_entry "$n" "$original"
         failed=1
-      else
-        succeeded=1
       fi
       continue
     fi
-    if ! inst="$(installed_version "$n")"; then
-      warn "$n 尚未安装或没有版本记录，跳过（用 sync）"
+    if [ ! -d "$target" ] || [ -L "$target" ]; then
+      warn "$n：$target 被文件或链接占用，未覆盖；确认后运行 sync --force $n 备份并替换"
+      failed=1
       continue
     fi
-    old_kind="${inst%%"$IFS_SEP"*}"
-    old_ver="${inst#*"$IFS_SEP"}"
-    old_repo=""
-    old_path=""
-    if source="$(installed_source "$n")"; then
-      IFS="$IFS_SEP" read -r old_repo old_path <<< "$source"
-      old_path="$(normalize_skill_path "$old_path")"
-    fi
-    source_changed=0
-    if [ "$old_repo" != "$repo" ] || [ "$old_path" != "$path" ]; then source_changed=1; fi
+    original="$(jq -c --arg n "$n" '.skills[] | select(.name == $n)' "$DATA_FILE")"
     update_entry_version "$n" "$new_ver" "$new_kind" "$(date '+%Y-%m-%d %H:%M')"
-    if [ "$new_ver" = "$old_ver" ] && [ "$new_kind" = "$old_kind" ] && [ "$source_changed" = "0" ]; then
-      ok "$n 已是最新（$(fmt_ver "$new_kind" "$new_ver")）"
-      succeeded=1
-    else
-      if [ "$source_changed" = "1" ]; then
-        info "$n：技能来源变化（$old_repo/$old_path → $repo/$path）"
-      else
-        info "$n：$(fmt_ver "$old_kind" "$old_ver") → $(fmt_ver "$new_kind" "$new_ver")"
-      fi
-      if ! install_one "$n" 1; then
+    if reconcile_dir "$n" "$new_kind" "$new_ver" 0 0; then rc=0; else rc=$?; fi
+    case "$rc" in
+      0) succeeded=1 ;;
+      3)
+        warn "$n：未覆盖；确认后运行 sync --force $n 备份并更新"
         restore_entry "$n" "$original"
-        failed=1
-      else
-        succeeded=1
-      fi
-    fi
+        failed=1 ;;
+      4)
+        warn "$n：现有内容无法确认是本工具安装，且无法联网校验，未处理；网络恢复后重试"
+        restore_entry "$n" "$original"
+        failed=1 ;;
+      *)
+        restore_entry "$n" "$original"
+        failed=1 ;;
+    esac
   done
   if [ "$succeeded" = "1" ]; then
     touch_updated_at
@@ -902,9 +1175,8 @@ cmd_update() {
 }
 
 cmd_sync() {
-  local force=0 dry=0 failed=0 succeeded=0 n repo path ver kind latest new_kind new_ver target sname inst old_kind old_ver fields missing_md original
-  local source old_repo old_path skill_name source_changed=0 seen_names="|"
-  local names=() unique_names=()
+  local force=0 dry=0 failed=0 succeeded=0 n repo latest new_kind new_ver target original rc
+  local names=() unique_names=() seen_names="|"
   while [ $# -gt 0 ]; do
     case "$1" in
       --force|-f) force=1; shift ;;
@@ -937,13 +1209,7 @@ cmd_sync() {
       continue
     fi
     original="$(jq -c --arg n "$n" '.skills[] | select(.name == $n)' "$DATA_FILE")"
-    fields="$(jq -r --arg n "$n" '.skills[] | select(.name == $n)
-      | [(.repo // ""), (if (.path // "") == "" then "." else .path end),
-         (.version // ""), (.version_kind // ""), (.skill_name // "")]
-      | map(tostring | gsub("[\u001f\n\r]"; "\\n")) | join("\u001f")' "$DATA_FILE")"
-    IFS="$IFS_SEP" read -r repo path ver kind skill_name <<< "$fields"
-    skill_name="${skill_name:-$n}"
-    path="$(normalize_skill_path "$path")"
+    repo="$(jq -r --arg n "$n" '.skills[] | select(.name == $n) | .repo' "$DATA_FILE")"
     if ! latest="$(resolve_version_cached "$repo")"; then
       warn "$n：查询 $repo 失败，跳过"
       failed=1
@@ -956,10 +1222,9 @@ cmd_sync() {
     fi
 
     target="$SKILLS_DIR/$n"
-    missing_md=0
-    if [ ! -d "$target" ]; then
+    if [ ! -d "$target" ] || [ -L "$target" ]; then
       if { [ -e "$target" ] || [ -L "$target" ]; } && [ "$force" != "1" ]; then
-        warn "$n：$target 不是目录且未纳入管理，跳过（--force 可备份并替换）"
+        warn "$n：$target 不是目录，跳过（--force 可备份并替换）"
         if [ "$dry" != "1" ]; then succeeded=1; fi
         continue
       fi
@@ -971,106 +1236,27 @@ cmd_sync() {
         fi
       else
         info "$n：目标缺失或不是目录，安装最新版"
-        if ! install_one "$n" "$force" "$force"; then
+        if install_one "$n" "$force"; then
+          succeeded=1
+        else
           restore_entry "$n" "$original"
           failed=1
-        else
-          succeeded=1
         fi
       fi
       continue
     fi
 
-    if [ ! -f "$target/SKILL.md" ]; then
-      warn "$n：$target 缺少 SKILL.md，按待更新处理"
-      missing_md=1
-    fi
-    sname="$(read_skill_name "$target/SKILL.md")"
-    if [ -n "$sname" ] && [ "$sname" != "$skill_name" ]; then
-      warn "$n：SKILL.md 的 name（$sname）与预期名称（$skill_name）不一致"
-    fi
-
-    if inst="$(installed_version "$n")"; then
-      old_kind="${inst%%"$IFS_SEP"*}"
-      old_ver="${inst#*"$IFS_SEP"}"
-      old_repo=""
-      old_path=""
-      if source="$(installed_source "$n")"; then
-        IFS="$IFS_SEP" read -r old_repo old_path <<< "$source"
-        old_path="$(normalize_skill_path "$old_path")"
-      fi
-      source_changed=0
-      if [ "$old_repo" != "$repo" ] || [ "$old_path" != "$path" ]; then source_changed=1; fi
-      if [ "$old_ver" = "$new_ver" ] && [ "$old_kind" = "$new_kind" ] && [ "$missing_md" = "0" ] && [ "$source_changed" = "0" ]; then
-        ok "$n 已是最新（$(fmt_ver "$new_kind" "$new_ver")）"
+    if reconcile_dir "$n" "$new_kind" "$new_ver" "$dry" "$force"; then rc=0; else rc=$?; fi
+    case "$rc" in
+      0|3|4)
+        # 3 = 内容无法确认而保护性跳过，4 = 无法联网校验而跳过：与「内容不同，跳过」一样不算失败
         if [ "$dry" != "1" ]; then succeeded=1; fi
-      elif [ "$dry" = "1" ]; then
-        if [ "$source_changed" = "1" ]; then
-          info "[dry-run] $n：技能来源变化（$old_repo/$old_path → $repo/$path），将重新安装"
-        else
-          info "[dry-run] $n：$(fmt_ver "$old_kind" "$old_ver") → $(fmt_ver "$new_kind" "$new_ver")"
-        fi
-      else
-        if [ "$source_changed" = "1" ]; then
-          info "$n：技能来源变化（$old_repo/$old_path → $repo/$path），重新安装"
-        else
-          info "$n：$(fmt_ver "$old_kind" "$old_ver") → $(fmt_ver "$new_kind" "$new_ver")"
-        fi
-        if ! install_one "$n" 1; then
-          restore_entry "$n" "$original"
-          failed=1
-        else
-          succeeded=1
-        fi
-      fi
-      continue
-    fi
-
-    # 已存在但没有版本记录：用 SKILL.md 内容判断是否与最新版一致
-    TMP_FILE="$(mktemp "${TMPDIR:-/tmp}/skill-md.XXXXXX")"
-    if fetch_skill_md "$repo" "$new_ver" "$path" "$TMP_FILE"; then
-      if cmp -s "$TMP_FILE" "$target/SKILL.md"; then
-        if [ "$dry" = "1" ]; then
-          info "[dry-run] $n：内容与最新版一致，将纳入管理"
-        elif adopt_skill "$n" "$target" "$repo" "$path" "$new_ver" "$new_kind" "$(date '+%Y-%m-%d %H:%M')"; then
-          ok "$n 已存在且内容与最新版一致，纳入管理"
-          succeeded=1
-        else
-          restore_entry "$n" "$original"
-          failed=1
-        fi
-      elif [ "$force" != "1" ]; then
-        warn "$n：已存在但内容与最新版不同，跳过（--force 可备份并更新）"
-        if [ "$dry" != "1" ]; then succeeded=1; fi
-      elif [ "$dry" = "1" ]; then
-        info "[dry-run] $n：已存在但内容不同，将备份并更新"
-      else
-        info "$n：已存在但内容与最新版不同，备份后更新"
-        if ! install_one "$n" 1 1; then
-          restore_entry "$n" "$original"
-          failed=1
-        else
-          succeeded=1
-        fi
-      fi
-    elif [ "$force" = "1" ]; then
-      if [ "$dry" = "1" ]; then
-        info "[dry-run] $n：无法校验远端内容，将备份并更新"
-      else
-        warn "$n：无法校验远端内容，按 --force 备份后更新"
-        if ! install_one "$n" 1 1; then
-          restore_entry "$n" "$original"
-          failed=1
-        else
-          succeeded=1
-        fi
-      fi
-    else
-      warn "$n：已存在但无法获取远端 SKILL.md 校验，跳过（--force 可备份并更新）"
-      if [ "$dry" != "1" ]; then succeeded=1; fi
-    fi
-    rm -f "$TMP_FILE"
-    TMP_FILE=""
+        ;;
+      *)
+        if [ "$dry" != "1" ]; then restore_entry "$n" "$original"; fi
+        failed=1
+        ;;
+    esac
   done
   if [ "$dry" = "1" ]; then
     info "dry-run 结束，未改动文件"
@@ -1082,7 +1268,7 @@ cmd_sync() {
 }
 
 cmd_status() {
-  local n ver kind inst st iv ik v
+  local n ver kind repo path rec marker known old_repo old_path old_ver old_kind st inst target
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) [ $# -ge 2 ] || die "--target 需要参数"; apply_target_arg "$2"; shift 2 ;;
@@ -1092,23 +1278,48 @@ cmd_status() {
     esac
   done
   info "目标目录：$SKILLS_DIR"
-  printf '%-30s %-12s %-12s %s\n' "名称" "已安装" "名单版本" "状态"
-  while IFS="$IFS_SEP" read -r n ver kind; do
-    inst="-"
-    if iv="$(installed_version "$n")"; then
-      ik="${iv%%"$IFS_SEP"*}"
-      v="${iv#*"$IFS_SEP"}"
-      inst="$(fmt_ver "$ik" "$v")"
+  if [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
+    if ! read_state >/dev/null; then
+      warn "中心状态文件无法读取（$STATE_FILE），以下状态按目录内的安装标记显示"
     fi
-    if [ "$inst" = "-" ]; then
-      if [ -e "$SKILLS_DIR/$n" ] || [ -L "$SKILLS_DIR/$n" ]; then st="未托管"; else st="未安装"; fi
-    elif [ "$ik" = "$kind" ] && [ "$v" = "$ver" ]; then
-      st="已最新"
+  fi
+  printf '%-30s %-12s %-12s %s\n' "名称" "已安装" "名单版本" "状态"
+  while IFS="$IFS_SEP" read -r n ver kind repo path; do
+    target="$SKILLS_DIR/$n"
+    path="$(normalize_skill_path "$path")"
+    rec="$(state_entry "$n")" || rec=""
+    marker="$(marker_entry "$n")" || marker=""
+    known="${marker:-$rec}"
+    inst="-"
+    if [ -n "$known" ]; then
+      IFS="$IFS_SEP" read -r old_repo old_path old_ver old_kind <<< "$known"
+      old_path="$(normalize_skill_path "$old_path")"
+      inst="$(fmt_ver "$old_kind" "$old_ver")"
+    fi
+    if ! { [ -e "$target" ] || [ -L "$target" ]; }; then
+      st="未安装"
+    elif [ -L "$target" ]; then
+      st="路径冲突"
+    elif [ ! -d "$target" ]; then
+      if [ -n "$rec" ]; then st="路径冲突"; else st="未托管"; fi
+    elif [ -z "$known" ]; then
+      st="未托管"
+    elif [ -z "$marker" ]; then
+      st="待验证"
+    elif [ -n "$rec" ] && ! records_equal "$rec" "$marker"; then
+      st="记录冲突"
+    elif [ ! -f "$target/SKILL.md" ]; then
+      st="入口损坏"
+    elif [ "$old_repo" != "$repo" ] || [ "$old_path" != "$path" ]; then
+      st="来源变化"
+    elif [ "$old_ver" = "$ver" ] && [ "$old_kind" = "$kind" ]; then
+      if [ -n "$rec" ]; then st="已最新"; else st="记录缺失"; fi
     else
       st="可更新"
     fi
     printf '%-30s %-12s %-12s %s\n' "$n" "$inst" "$(fmt_ver "$kind" "$ver")" "$st"
-  done < <(jq -r '.skills[] | [(.name // ""), (.version // ""), (.version_kind // "")]
+  done < <(jq -r '.skills[] | [(.name // ""), (.version // ""), (.version_kind // ""), (.repo // ""),
+      (if (.path // "") == "" then "." else .path end)]
     | map(tostring | gsub("[\u001f\n\r]"; "\\n")) | join("\u001f")' "$DATA_FILE")
 }
 
@@ -1321,7 +1532,7 @@ cmd_help() {
   ./fenix-selected-skills.sh install [名称...] [--force] [--target ...]
                                        按名单当前版本安装，默认跳过非托管同名目录
   ./fenix-selected-skills.sh update [名称...] [--target ...]
-                                       已安装项有新版则重装
+                                       已安装项有新版则重装（默认只处理中心记录中在名单内的技能）
   ./fenix-selected-skills.sh status [--target ...]    安装状态与名单记录版本（不联网）
   ./fenix-selected-skills.sh env                      打印环境信息（平台 / 依赖 / 目标目录）
   ./fenix-selected-skills.sh list                     打印名单表格
@@ -1362,9 +1573,16 @@ cmd_help() {
   check --network 只读取各 skill 的 SKILL.md 校验，不下载仓库。
   sync/update 会联网并把版本写回名单 JSON 和生成的 Markdown；sync --dry-run 不写任何文件。
   sync/install/update 任一安装失败时最终返回非零；sync/update 恢复失败条目的原 JSON 版本记录。
-  版本不变但 repo/path 变化时也会重新安装。
-  非托管同名目录只有内容与远端一致时才直接纳入管理；内容不同或无法校验时，
-  必须加 --force 才会备份到 <目标目录>/.backups/<名称>-<时间> 后替换。
+  版本不变但 repo/path 变化、或 SKILL.md 缺失时也会重新安装。
+  中心记录缺失、安装标记无效或两份记录不一致时，先逐文件核对已记录的版本再重装。
+  非托管同名目录要与最新版的整个目录逐文件一致才直接纳入管理（比较时接受 UTF-8 文本的 LF 与 CRLF 差异，
+  以及 .DS_Store、__pycache__、.pytest_cache 等系统/缓存垃圾文件）；内容不同或无法校验时，必须加 --force
+  才会先备份到 <目标目录>/.backups/<名称>-<时间> 再替换。install --force 同样会先备份这类内容。
+  update 默认处理名单内有中心记录或有效安装标记的技能，会跳过未登记的目录和名单外的记录。
+  技能路径被文件或目录链接占用时，可用 sync --force 备份该文件或链接后替换。
+  中心状态文件损坏时不会覆盖重建：保留原文件并报错退出。
+  status 的状态：已最新 / 可更新 / 来源变化 / 入口损坏（缺 SKILL.md）/ 待验证（有中心记录
+  但目录内无有效标记）/ 记录缺失（只有安装标记）/ 记录冲突 / 路径冲突（被文件或链接占用）/ 未托管 / 未安装。
 EOF
 }
 

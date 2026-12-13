@@ -158,6 +158,28 @@ class SkillsScriptTest(unittest.TestCase):
     def read_data(self):
         return json.loads(self.data.read_text(encoding="utf-8"))
 
+    def base_entry(self, **updates):
+        entry = {
+            "type": "测试", "name": "root-skill", "repo": "demo/root", "path": "",
+            "version": self.version, "version_kind": "commit", "description": "", "checked_at": "",
+        }
+        entry.update(updates)
+        return entry
+
+    def commit_files(self, work, bare, files, message="update"):
+        """写入（值为 None 表示删除）文件后提交并推送到 bare 仓库，返回新的提交 SHA。"""
+        for rel, content in files.items():
+            path = work / rel
+            if content is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+        self.run_git("-C", work, "add", "-A")
+        self.run_git("-C", work, "commit", "--quiet", "-m", message)
+        self.push_current(work, bare)
+        return self.run_git("-C", work, "rev-parse", "HEAD")
+
     def run_script(self, *args, env=None, expected=0):
         actual_env = dict(os.environ, HOME=str(self.tmp), NO_COLOR="1")
         if env:
@@ -200,6 +222,8 @@ class SkillsScriptTest(unittest.TestCase):
         return {"PATH": str(bindir) + os.pathsep + os.environ.get("PATH", "")}
 
     def remote_md_env(self, source):
+        # 旧实现只用 curl 取远端 SKILL.md 做比较；这里让 curl 替身返回指定文件，
+        # 以便回归用例能复现「SKILL.md 相同但配套文件不同」的场景（BUG-056）。
         bindir = self.tmp / "bin-remote-md"
         bindir.mkdir(exist_ok=True)
         if self.native_windows:
@@ -233,13 +257,30 @@ class SkillsScriptTest(unittest.TestCase):
             "PATH": str(bindir) + os.pathsep + os.environ.get("PATH", ""),
             "FIXTURE_SKILL": str(source),
         }
-        if self.native_windows:
+        return env
+
+    def git_offline_env(self):
+        """让 git 只能 ls-remote、不能 clone/fetch：模拟版本可查但内容无法下载。"""
+        env = {"REAL_GIT": shutil.which("git")}
+        if self.implementation == "bash":
+            bindir = self.tmp / "bin-git-offline"
+            bindir.mkdir()
+            wrapper = bindir / "git"
+            wrapper.write_text(
+                '#!/bin/sh\ncase "$*" in *clone*|*fetch*) exit 1;; esac\nexec "$REAL_GIT" "$@"\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            env["PATH"] = str(bindir) + os.pathsep + os.environ["PATH"]
+        else:
             script = self.script.read_text(encoding="utf-8-sig")
-            boundary = "function Get-RemoteSkillMd("
-            override = 'if ($env:FENIX_TEST_CURL) { $script:CurlCmd = Get-Command $env:FENIX_TEST_CURL }\n\n'
-            if override not in script:
-                self.script.write_text(script.replace(boundary, override + boundary, 1), encoding="utf-8-sig")
-            env["FENIX_TEST_CURL"] = str(curl)
+            self.script.write_text(
+                "function git {\n"
+                "  if ($args -contains 'clone' -or $args -contains 'fetch') { $global:LASTEXITCODE = 1; return }\n"
+                "  & $env:REAL_GIT @args\n"
+                "}\n" + script,
+                encoding="utf-8-sig",
+            )
         return env
 
     def install(self):
@@ -561,15 +602,13 @@ class SkillsScriptTest(unittest.TestCase):
         self.assertTrue((self.target / "root-skill" / "SKILL.md").is_file())
 
     def test_sync_dry_run_adoption_is_explicit_and_writes_nothing(self):
-        source = self.tmp / "work-demo-root" / "SKILL.md"
+        work = self.tmp / "work-demo-root"
         skill = self.target / "root-skill"
         skill.mkdir(parents=True)
-        shutil.copyfile(source, skill / "SKILL.md")
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, skill / name)
         before = digest(self.data)
-        proc = self.run_script(
-            "sync", "root-skill", "--dry-run", "--target", self.target,
-            env=self.remote_md_env(source),
-        )
+        proc = self.run_script("sync", "root-skill", "--dry-run", "--target", self.target)
         self.assertIn("[dry-run] root-skill：内容与最新版一致，将纳入管理", proc.stdout)
         self.assertEqual(digest(self.data), before)
         self.assertFalse((skill / ".skill-manager.json").exists())
@@ -780,65 +819,67 @@ class SkillsScriptTest(unittest.TestCase):
         self.assert_failed_rollback_preserves_old_directory(fail_replacement=False)
 
     def test_adoption_marker_failure_leaves_existing_state_unchanged(self):
-        source = self.tmp / "work-demo-root" / "SKILL.md"
+        work = self.tmp / "work-demo-root"
         target = self.target / "root-skill"
         marker = target / ".skill-manager.json"
         marker.mkdir(parents=True)
         (marker / "keep").write_bytes(b"keep")
-        shutil.copyfile(source, target / "SKILL.md")
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, target / name)
         state = self.target / ".skills-manager.json"
         before_state = b'{"skills":{"other":{"version":"v1.0.0"}}}\n'
         state.write_bytes(before_state)
         original = self.read_data()["skills"][0]
         self.run_git("-C", self.repo, "tag", "v2.0.0")
-        result = self.run_script(
-            "sync", "root-skill", "--target", self.target, env=self.remote_md_env(source), expected=1,
-        )
+        result = self.run_script("sync", "root-skill", "--target", self.target, expected=1)
         self.assertNotIn("纳入管理", result.stdout)
         self.assertEqual(state.read_bytes(), before_state)
         self.assertEqual(self.read_data()["skills"][0], original)
         self.assertEqual((marker / "keep").read_bytes(), b"keep")
 
     def test_adoption_state_failure_removes_new_marker_and_can_retry(self):
-        source = self.tmp / "work-demo-root" / "SKILL.md"
+        work = self.tmp / "work-demo-root"
         target = self.target / "root-skill"
         target.mkdir(parents=True)
-        shutil.copyfile(source, target / "SKILL.md")
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, target / name)
         state = self.target / ".skills-manager.json"
         state.mkdir()
         (state / "keep").write_bytes(b"keep")
         original = self.read_data()["skills"][0]
         self.run_git("-C", self.repo, "tag", "v2.0.0")
-        env = self.remote_md_env(source)
-        result = self.run_script("sync", "root-skill", "--target", self.target, env=env, expected=1)
+        result = self.run_script("sync", "root-skill", "--target", self.target, expected=1)
         marker = target / ".skill-manager.json"
         self.assertNotIn("纳入管理", result.stdout)
         self.assertFalse(marker.exists())
         self.assertEqual(list(state.iterdir()), [state / "keep"])
         self.assertEqual(self.read_data()["skills"][0], original)
         shutil.rmtree(state)
-        self.run_script("sync", "root-skill", "--target", self.target, env=env)
+        self.run_script("sync", "root-skill", "--target", self.target)
         self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["version"], "v2.0.0")
         self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["skills"]["root-skill"]["version"], "v2.0.0")
 
     def test_leftover_adoption_marker_does_not_authorize_overwrite(self):
-        source = self.tmp / "work-demo-root" / "SKILL.md"
+        # BUG-039：收编中途失败留下的 adoption_pending 标记，不能单独授权覆盖本地文件。
+        work = self.tmp / "work-demo-root"
         target = self.target / "root-skill"
         target.mkdir(parents=True)
-        shutil.copyfile(source, target / "SKILL.md")
-        local_file = target / "local.txt"
-        local_file.write_bytes(b"local")
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, target / name)
         state = self.target / ".skills-manager.json"
         state.mkdir()
         marker = target / ".skill-manager.json"
-        env = self.remote_md_env(source)
+        env = {}
         if self.implementation == "bash":
-            stub = Path(env["PATH"].split(os.pathsep)[0]) / "rm"
+            bindir = self.tmp / "bin-marker-remove"
+            bindir.mkdir()
+            stub = bindir / "rm"
             stub.write_text(
                 '#!/bin/sh\ncase "$*" in */.skill-manager.json) exit 1;; esac\nexec /bin/rm "$@"\n',
                 encoding="utf-8",
             )
             stub.chmod(0o755)
+            env["PATH"] = str(bindir) + os.pathsep + os.environ["PATH"]
         else:
             script = self.script.read_text(encoding="utf-8-sig")
             self.script.write_text(
@@ -849,22 +890,45 @@ class SkillsScriptTest(unittest.TestCase):
                 "}\n" + script,
                 encoding="utf-8-sig",
             )
+        # 状态写入失败、撤销标记也失败：留下 adoption_pending 标记，本次 sync 失败
         result = self.run_script("sync", "root-skill", "--target", self.target, env=env, expected=1)
         self.assertTrue(marker.is_file(), result.stdout + result.stderr)
-        state.rmdir()
-        self.run_git("-C", self.repo, "tag", "v2.0.0")
-        changed_source = self.tmp / "different-SKILL.md"
-        changed_source.write_text("different remote content\n", encoding="utf-8")
-        self.run_script(
-            "sync", "root-skill", "--target", self.target,
-            env=dict(env, FIXTURE_SKILL=str(changed_source)),
-        )
+        self.assertIs(json.loads(marker.read_text(encoding="utf-8"))["adoption_pending"], True)
+
+        def content():
+            return {p.name: p.read_bytes() for p in target.iterdir() if p.name != ".skill-manager.json"}
+
+        # 内容仍与最新版一致：中心记录可写后再次 sync 完成收编，本地文件原样保留；
+        # 收编标记随中心记录一起升级为普通安装标记，之后不必每次联网核对
+        shutil.rmtree(state)
+        before = content()
+        self.run_script("sync", "root-skill", "--target", self.target, env=env)
+        marker_value = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertIsNone(marker_value.get("adoption_pending"))
+        self.assertEqual((marker_value["repo"], marker_value["version"]), ("demo/root", self.version))
+        self.assertEqual(content(), before)
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["skills"]["root-skill"]["version"], self.version)
+
+        # 只剩 pending 标记、内容又与最新版不同：不能当作已托管覆盖，必须 --force 且先备份
+        local_file = target / "local.txt"
+        local_file.write_bytes(b"local")
+        state.unlink()
+        marker.write_text(json.dumps({
+            "repo": "demo/root", "path": "", "version": self.version, "version_kind": "commit",
+            "installed_at": "2026-01-01 00:00", "adoption_pending": True,
+        }), encoding="utf-8")
+        result = self.run_script("sync", "root-skill", "--target", self.target)
+        output = result.stdout + result.stderr
+        self.assertNotIn("已最新", output)
+        self.assertNotIn("纳入管理", output)
         self.assertTrue(local_file.is_file(), "半写的收编标记不能授权覆盖本地文件")
         self.assertEqual(local_file.read_bytes(), b"local")
         self.assertFalse(state.exists())
-        self.run_script("sync", "root-skill", "--target", self.target, env=env)
-        self.assertEqual(local_file.read_bytes(), b"local")
-        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["skills"]["root-skill"]["version"], "v2.0.0")
+        self.run_script("sync", "root-skill", "--force", "--target", self.target)
+        self.assertFalse(local_file.is_file())
+        backups = list((self.target / ".backups").glob("root-skill-*"))
+        self.assertEqual((backups[0] / "local.txt").read_bytes(), b"local")
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["skills"]["root-skill"]["version"], self.version)
 
     def test_branch_with_same_name_does_not_shadow_tag(self):
         bare, _ = self.make_repo("demo", "ambiguous", "", tags=("v1.0.0",))
@@ -921,6 +985,520 @@ class SkillsScriptTest(unittest.TestCase):
         self.write_data(data["skills"])
         self.run_script("install", "root-skill", "--target", self.target, expected=1)
         self.assertFalse((self.target / "root-skill").exists())
+
+    def test_empty_marker_is_not_a_managed_credential(self):
+        # BUG-053：空对象或残缺的 .skill-manager.json 不能让 install 无备份覆盖本地文件。
+        state = self.target / ".skills-manager.json"
+        for marker in (None, {}, {"repo": "demo/root", "path": ""}):
+            with self.subTest(marker=marker):
+                shutil.rmtree(self.target, ignore_errors=True)
+                skill = self.target / "root-skill"
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text("local notes\n", encoding="utf-8")
+                (skill / "mine.txt").write_text("mine\n", encoding="utf-8")
+                if marker is not None:
+                    (skill / ".skill-manager.json").write_text(json.dumps(marker), encoding="utf-8")
+                proc = self.run_script("install", "root-skill", "--target", self.target)
+                self.assertIn("--force", proc.stdout + proc.stderr)
+                self.assertEqual((skill / "SKILL.md").read_text(encoding="utf-8"), "local notes\n")
+                self.assertEqual((skill / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+                self.assertFalse(state.exists())
+                self.assertIn("未托管", self.run_script("status", "--target", self.target).stdout)
+                # install --force 可以覆盖，但必须先备份
+                self.run_script("install", "root-skill", "--force", "--target", self.target)
+                self.assertIn("name: root-skill", (skill / "SKILL.md").read_text(encoding="utf-8"))
+                self.assertFalse((skill / "mine.txt").exists())
+                backups = list((self.target / ".backups").glob("root-skill-*"))
+                self.assertEqual(len(backups), 1)
+                self.assertEqual((backups[0] / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+
+    def test_update_does_not_delete_file_that_replaced_registered_directory(self):
+        # BUG-054：已登记的技能目录被普通文件占用时，update 不得直接删除该文件。
+        self.install()
+        skill = self.target / "root-skill"
+        shutil.rmtree(skill)
+        skill.write_text("important\n", encoding="utf-8")
+        status = self.run_script("status", "--target", self.target).stdout
+        self.assertIn("路径冲突", status)
+        proc = self.run_script("update", "root-skill", "--target", self.target, expected=1)
+        self.assertIn("sync --force", proc.stdout + proc.stderr)
+        self.assertEqual(skill.read_text(encoding="utf-8"), "important\n")
+        proc = self.run_script("sync", "root-skill", "--dry-run", "--force", "--target", self.target)
+        self.assertIn("同名非目录将备份并替换", proc.stdout)
+        self.assertEqual(skill.read_text(encoding="utf-8"), "important\n")
+        self.run_script("sync", "root-skill", "--force", "--target", self.target)
+        self.assertTrue(skill.is_dir())
+        self.assertIn("name: root-skill", (skill / "SKILL.md").read_text(encoding="utf-8"))
+        backups = [path for path in (self.target / ".backups").glob("root-skill-*") if path.is_file()]
+        self.assertEqual([path.read_text(encoding="utf-8") for path in backups], ["important\n"])
+
+    def test_replaced_unmarked_directory_is_protected(self):
+        # BUG-054：已登记的技能目录被换成没有安装标记的另一个目录时，不能继续当作已托管。
+        self.install()
+        skill = self.target / "root-skill"
+        shutil.rmtree(skill)
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: something-else\n---\nlocal\n", encoding="utf-8")
+        (skill / "mine.txt").write_text("mine\n", encoding="utf-8")
+        status = self.run_script("status", "--target", self.target).stdout
+        self.assertIn("待验证", status)
+        self.assertNotIn("已最新", status)
+        self.run_script("install", "root-skill", "--target", self.target)
+        self.assertEqual((skill / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+        self.assertFalse((self.target / ".backups").exists())
+        proc = self.run_script("update", "root-skill", "--target", self.target, expected=1)
+        self.assertIn("sync --force", proc.stdout + proc.stderr)
+        self.assertEqual((skill / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+        proc = self.run_script("sync", "root-skill", "--target", self.target)
+        output = proc.stdout + proc.stderr
+        self.assertIn("--force", output)
+        self.assertNotIn("已最新", output)
+        self.assertEqual((skill / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+        self.run_script("sync", "root-skill", "--force", "--target", self.target)
+        self.assertIn("name: root-skill", (skill / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertFalse((skill / "mine.txt").exists())
+        backups = list((self.target / ".backups").glob("root-skill-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+
+    def test_recorded_directory_without_marker_is_verified_before_replacement(self):
+        # 目录内标记丢失但中心记录还在：内容仍是记录所指版本时直接续用，不需要 --force，也不产生备份。
+        bare, _ = self.make_repo("demo", "lost", "skills/x", tags=("v1.0.0",))
+        work = self.tmp / "work-demo-lost"
+        self.write_data([self.base_entry(repo="demo/lost", path="skills/x", version="v1.0.0", version_kind="tag")])
+        self.install()
+        skill = self.target / "root-skill"
+        (skill / ".skill-manager.json").unlink()
+        self.commit_files(work, bare, {"skills/x/payload.txt": "payload v2\n"})
+        self.run_git("-C", bare, "tag", "v2.0.0")
+        proc = self.run_script("sync", "root-skill", "--target", self.target)
+        output = proc.stdout + proc.stderr
+        self.assertNotIn("--force", output)
+        self.assertIn("已安装到", output)
+        self.assertIn("v2.0.0", output)
+        self.assertFalse((self.target / ".backups").exists())
+        self.assertEqual((skill / "payload.txt").read_text(encoding="utf-8"), "payload v2\n")
+        marker = json.loads((skill / ".skill-manager.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["version"], "v2.0.0")
+        self.assertEqual(self.read_data()["skills"][0]["version"], "v2.0.0")
+
+    def test_sync_compares_whole_directory_before_adoption(self):
+        # BUG-056：只比较 SKILL.md 会把缺少配套文件的旧目录登记成最新版。
+        bare, _ = self.make_repo("demo", "partial", "skills/x")
+        work = self.tmp / "work-demo-partial"
+        v1 = self.commit_files(work, bare, {"skills/x/AGENTS.md": "old agents\n"})
+        self.run_git("-C", bare, "tag", "v1.0.0", v1)
+        self.commit_files(work, bare, {"skills/x/AGENTS.md": "new agents\n", "skills/x/REFERENCE.md": "reference\n"})
+        self.run_git("-C", bare, "tag", "v2.0.0")
+        self.write_data([self.base_entry(
+            name="partial-skill", skill_name="root-skill", repo="demo/partial", path="skills/x",
+            version="v2.0.0", version_kind="tag",
+        )])
+
+        def stale_copy(extra=None):
+            shutil.rmtree(self.target, ignore_errors=True)
+            skill = self.target / "partial-skill"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text((work / "skills/x/SKILL.md").read_text(encoding="utf-8"), encoding="utf-8")
+            (skill / "AGENTS.md").write_text("old agents\n", encoding="utf-8")
+            for name, content in (extra or {}).items():
+                (skill / name).write_text(content, encoding="utf-8")
+            return skill
+
+        # SKILL.md 与最新版相同，但 AGENTS.md 是旧的、还缺 REFERENCE.md：不能登记成最新版。
+        # curl 替身返回与最新版相同的 SKILL.md，旧实现只比较它就会误判为内容一致。
+        skill = stale_copy()
+        proc = self.run_script(
+            "sync", "partial-skill", "--target", self.target,
+            env=self.remote_md_env(work / "skills/x/SKILL.md"),
+        )
+        self.assertNotIn("纳入管理", proc.stdout)
+        self.assertNotIn("已最新", proc.stdout)
+        self.assertIn("--force", proc.stdout + proc.stderr)
+        self.assertFalse((self.target / ".skills-manager.json").exists())
+        self.run_script("sync", "partial-skill", "--force", "--target", self.target)
+        self.assertEqual((skill / "AGENTS.md").read_text(encoding="utf-8"), "new agents\n")
+        self.assertTrue((skill / "REFERENCE.md").is_file())
+        marker = json.loads((skill / ".skill-manager.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["version"], "v2.0.0")
+
+        # 带有自有文件的目录：下次升级前必须先备份，不能无备份丢失
+        skill = stale_copy({"mine.txt": "mine\n"})
+        self.run_script("sync", "partial-skill", "--force", "--target", self.target)
+        self.assertFalse((skill / "mine.txt").exists())
+        backups = [path for path in (self.target / ".backups").glob("partial-skill-*") if (path / "mine.txt").exists()]
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+
+    def test_sync_adopts_identical_directory_ignoring_crlf_and_junk(self):
+        # 整个目录与最新版一致时直接纳入管理：换行符差异（Windows autocrlf）与系统/缓存垃圾文件不算差异。
+        work = self.tmp / "work-demo-root"
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_bytes((work / "SKILL.md").read_bytes().replace(b"\n", b"\r\n"))
+        (skill / "payload.txt").write_bytes((work / "payload.txt").read_bytes())
+        (skill / ".DS_Store").write_bytes(b"\x00\x00junk")
+        (skill / "__pycache__").mkdir()
+        (skill / "__pycache__" / "x.cpython-313.pyc").write_bytes(b"\x00")
+        for cache in ("scripts/.pytest_cache/CACHEDIR.TAG", "scripts/.ruff_cache/0.15.22/blob"):
+            path = skill / cache
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"\x00cache")
+        proc = self.run_script("sync", "root-skill", "--target", self.target)
+        self.assertIn("纳入管理", proc.stdout)
+        self.assertFalse((self.target / ".backups").exists())
+        self.assertTrue((skill / "__pycache__" / "x.cpython-313.pyc").is_file())
+        self.assertTrue((skill / "scripts" / ".ruff_cache" / "0.15.22" / "blob").is_file())
+        state = self.target / ".skills-manager.json"
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["skills"]["root-skill"]["version"], self.version)
+        # 内容真有差异（多一个非垃圾文件）时仍然保护
+        shutil.rmtree(self.target)
+        skill.mkdir(parents=True)
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, skill / name)
+        (skill / "notes.txt").write_text("mine\n", encoding="utf-8")
+        proc = self.run_script("sync", "root-skill", "--target", self.target)
+        self.assertNotIn("纳入管理", proc.stdout)
+        self.assertEqual((skill / "notes.txt").read_text(encoding="utf-8"), "mine\n")
+
+    def test_corrupted_state_file_is_preserved(self):
+        # BUG-055：中心状态文件损坏时不能当成首次安装覆盖重建。
+        self.target.mkdir(parents=True)
+        state = self.target / ".skills-manager.json"
+        broken = b'{"skills":{"other":{"repo":"a/b","version":"v1.0.0"'
+        state.write_bytes(broken)
+        proc = self.run_script("install", "root-skill", "--target", self.target, expected=1)
+        self.assertIn(str(state), proc.stdout + proc.stderr)
+        self.assertEqual(state.read_bytes(), broken)
+        self.assertFalse((self.target / "root-skill").exists())
+        self.assertEqual(list(self.target.glob(".install-*")), [])
+        proc = self.run_script("sync", "root-skill", "--target", self.target, expected=1)
+        self.assertEqual(state.read_bytes(), broken)
+        proc = self.run_script("update", "--target", self.target, expected=1)
+        self.assertIn(str(state), proc.stdout + proc.stderr)
+        self.assertEqual(state.read_bytes(), broken)
+        # 只读命令仍可运行
+        status = self.run_script("status", "--target", self.target).stdout
+        self.assertIn("未安装", status)
+
+    def test_default_update_skips_records_outside_list(self):
+        # BUG-057：中心记录含名单外条目时，无参数 update 不应持续返回失败。
+        _, nested_version = self.make_repo("demo", "nested", "skills/x")
+        self.write_data([
+            self.base_entry(),
+            self.base_entry(name="nested-skill", repo="demo/nested", path="skills/x", version=nested_version),
+        ])
+        self.run_script("install", "--target", self.target)
+        state = self.target / ".skills-manager.json"
+        self.assertEqual(
+            sorted(json.loads(state.read_text(encoding="utf-8"))["skills"]), ["nested-skill", "root-skill"]
+        )
+        nested_md = (self.target / "nested-skill" / "SKILL.md").read_bytes()
+        self.run_script("remove", "nested-skill")
+        proc = self.run_script("update", "--target", self.target)
+        output = proc.stdout + proc.stderr
+        self.assertIn("root-skill 已是最新", output)
+        self.assertIn("nested-skill", output)
+        self.assertIn("不在名单中", output)
+        self.assertNotIn("失败", output)
+        self.assertEqual((self.target / "nested-skill" / "SKILL.md").read_bytes(), nested_md)
+        self.assertEqual(
+            sorted(json.loads(state.read_text(encoding="utf-8"))["skills"]), ["nested-skill", "root-skill"]
+        )
+        # 显式传入名单外的名称仍然报错
+        proc = self.run_script("update", "nested-skill", "--target", self.target, expected=1)
+        self.assertIn("不在名单中", proc.stdout + proc.stderr)
+
+    def test_missing_skill_md_is_reported_and_reinstalled(self):
+        # BUG-058：缺失 SKILL.md 的同版本目录不能被判为已最新。
+        self.install()
+        skill_md = self.target / "root-skill" / "SKILL.md"
+        skill_md.unlink()
+        status = self.run_script("status", "--target", self.target).stdout
+        self.assertIn("入口损坏", status)
+        self.assertNotIn("已最新", status)
+        proc = self.run_script("update", "root-skill", "--target", self.target)
+        self.assertNotIn("已是最新", proc.stdout)
+        self.assertTrue(skill_md.is_file())
+        self.assertIn("已最新", self.run_script("status", "--target", self.target).stdout)
+        # SKILL.md 是目录时同样按入口损坏处理
+        skill_md.unlink()
+        skill_md.mkdir()
+        status = self.run_script("status", "--target", self.target).stdout
+        self.assertIn("入口损坏", status)
+
+    def test_status_reports_source_change(self):
+        # BUG-058：只改名单 path 时，status 不能报已最新。
+        bare, _ = self.make_repo("demo", "source", "first")
+        work = self.tmp / "work-demo-source"
+        version = self.commit_files(work, bare, {
+            "second/SKILL.md": "---\nname: root-skill\n---\nsecond\n",
+            "second/payload.txt": "second\n",
+        })
+        self.write_data([self.base_entry(repo="demo/source", path="first", version=version)])
+        self.install()
+        self.assertIn("已最新", self.run_script("status", "--target", self.target).stdout)
+        data = self.read_data()
+        data["skills"][0]["path"] = "second"
+        self.write_data(data["skills"])
+        status = self.run_script("status", "--target", self.target).stdout
+        self.assertIn("来源变化", status)
+        self.assertNotIn("已最新", status)
+
+    def test_sync_restores_central_record_from_install_marker(self):
+        # BUG-059：中心记录丢失但安装标记有效时，sync 应在确认内容后补回记录，默认 update 也不漏项。
+        self.install()
+        state = self.target / ".skills-manager.json"
+        skill = self.target / "root-skill"
+        state.unlink()
+        proc = self.run_script("sync", "root-skill", "--dry-run", "--target", self.target)
+        self.assertIn("将补回中心记录", proc.stdout)
+        self.assertFalse(state.exists())
+        proc = self.run_script("sync", "root-skill", "--target", self.target)
+        self.assertIn("补回中心记录", proc.stdout)
+        record = json.loads(state.read_text(encoding="utf-8"))["skills"]["root-skill"]
+        self.assertEqual((record["repo"], record["version"]), ("demo/root", self.version))
+        proc = self.run_script("update", "--target", self.target)
+        self.assertIn("root-skill 已是最新", proc.stdout)
+
+        # 本地内容已与标记版本不一致：不补回记录，也不覆盖；--force 才备份重装
+        state.unlink()
+        (skill / "mine.txt").write_text("mine\n", encoding="utf-8")
+        proc = self.run_script("sync", "root-skill", "--target", self.target)
+        output = proc.stdout + proc.stderr
+        self.assertNotIn("已补回中心记录", output)
+        self.assertNotIn("已最新", output)
+        self.assertFalse(state.exists())
+        self.assertEqual((skill / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+        self.run_script("sync", "root-skill", "--force", "--target", self.target)
+        self.assertFalse((skill / "mine.txt").exists())
+        backups = list((self.target / ".backups").glob("root-skill-*"))
+        self.assertEqual((backups[0] / "mine.txt").read_text(encoding="utf-8"), "mine\n")
+        record = json.loads(state.read_text(encoding="utf-8"))["skills"]["root-skill"]
+        self.assertEqual(record["version"], self.version)
+
+    def test_pending_adoption_marker_is_verified_and_upgraded(self):
+        # 历史上被收编的目录只有 adoption_pending 标记和中心记录。目录内容（忽略缓存目录）仍是记录所指版本时，
+        # status 显示待验证；update 核对后补写普通安装标记并报已最新，不产生备份，也不动本地文件。
+        self.install()
+        skill = self.target / "root-skill"
+        marker_path = skill / ".skill-manager.json"
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        marker["adoption_pending"] = True
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        caches = [skill / "scripts" / ".pytest_cache" / "CACHEDIR.TAG", skill / "scripts" / ".ruff_cache" / "0.15" / "blob"]
+        for path in caches:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"\x00cache")
+        self.assertIn("待验证", self.run_script("status", "--target", self.target).stdout)
+        proc = self.run_script("update", "root-skill", "--target", self.target)
+        self.assertIn("root-skill 已是最新", proc.stdout)
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertIsNone(marker.get("adoption_pending"))
+        self.assertEqual(marker["version"], self.version)
+        self.assertFalse((self.target / ".backups").exists())
+        for path in caches:
+            self.assertTrue(path.is_file())
+        self.assertIn("已最新", self.run_script("status", "--target", self.target).stdout)
+
+    def test_unverifiable_directory_is_skipped_by_sync_and_fails_update(self):
+        # 目录内标记丢失、内容又无法联网核对：sync 保护性跳过并成功返回，update 明确失败并提示重试。
+        self.install()
+        skill = self.target / "root-skill"
+        (skill / ".skill-manager.json").unlink()
+        (skill / "mine.txt").write_text("mine\n", encoding="utf-8")
+        self.run_git("-C", self.repo, "tag", "v2.0.0")
+        env = self.git_offline_env()
+        proc = self.run_script("sync", "root-skill", "--target", self.target, env=env)
+        self.assertIn("无法获取远端内容校验", proc.stdout + proc.stderr)
+        self.assertTrue((skill / "mine.txt").is_file())
+        proc = self.run_script("update", "root-skill", "--target", self.target, env=env, expected=1)
+        self.assertIn("无法联网校验", proc.stdout + proc.stderr)
+        self.assertTrue((skill / "mine.txt").is_file())
+        self.assertIn("待验证", self.run_script("status", "--target", self.target).stdout)
+
+
+    def test_bug060_orphan_marker_requires_verification_before_upgrade(self):
+        self.install()
+        skill = self.target / "root-skill"
+        state = self.target / ".skills-manager.json"
+        state.unlink()
+        (skill / "mine.txt").write_bytes(b"local")
+        work = self.tmp / "work-demo-root"
+        self.commit_files(work, self.repo, {"payload.txt": "v2\n"})
+        self.run_script("update", "--target", self.target, expected=1)
+        self.assertFalse(state.exists())
+        self.assertEqual((skill / "mine.txt").read_bytes(), b"local")
+        self.run_script("sync", "--force", "--target", self.target)
+        backup, = (self.target / ".backups").glob("root-skill-*")
+        self.assertEqual((backup / "mine.txt").read_bytes(), b"local")
+        self.assertEqual((skill / "payload.txt").read_bytes(), b"v2\n")
+
+    def test_bug061_malformed_marker_cannot_authorize_install(self):
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        (skill / "mine.txt").write_bytes(b"local")
+        (skill / ".skill-manager.json").write_text(json.dumps({
+            "repo": "missing-owner", "path": "", "version": "?", "version_kind": "invalid"
+        }), encoding="utf-8")
+        self.install()
+        self.assertEqual((skill / "mine.txt").read_bytes(), b"local")
+        self.assertFalse((self.target / ".skills-manager.json").exists())
+
+    def test_bug062_restored_old_directory_conflicts_with_central_record(self):
+        self.install()
+        skill = self.target / "root-skill"
+        old = self.tmp / "old"
+        shutil.copytree(skill, old)
+        version = self.commit_files(self.tmp / "work-demo-root", self.repo, {"payload.txt": "v2\n"})
+        self.run_script("update", "--target", self.target)
+        shutil.rmtree(skill)
+        shutil.copytree(old, skill)
+        status = self.run_script("status", "--target", self.target).stdout
+        self.assertIn("记录冲突", status)
+        self.run_script("update", "--target", self.target)
+        self.assertEqual((skill / "payload.txt").read_bytes(), b"v2\n")
+        marker = json.loads((skill / ".skill-manager.json").read_text(encoding="utf-8"))
+        self.assertEqual(marker["version"], version)
+
+    def test_bug063_binary_files_cannot_match_by_stripping_cr(self):
+        work = self.tmp / "work-demo-root"
+        (work / "data.bin").write_bytes(b"value\x00\r\n")
+        self.run_git("-C", work, "add", "data.bin")
+        self.run_git("-C", work, "commit", "-qm", "binary")
+        self.push_current(work, self.repo)
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, skill / name)
+        (skill / "data.bin").write_bytes(b"value\x00\n")
+        self.run_script("sync", "--target", self.target)
+        self.assertFalse((skill / ".skill-manager.json").exists())
+        self.assertEqual((skill / "data.bin").read_bytes(), b"value\x00\n")
+
+    def test_bug064_managed_upgrade_dry_run_succeeds(self):
+        self.install()
+        self.commit_files(self.tmp / "work-demo-root", self.repo, {"payload.txt": "v2\n"})
+        before = digest(self.data)
+        proc = self.run_script("sync", "--dry-run", "--target", self.target)
+        self.assertIn("将重新安装", proc.stdout)
+        self.assertEqual(digest(self.data), before)
+
+    def test_bug065_directory_comparison_supports_relative_target(self):
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(self.tmp / "work-demo-root" / name, skill / name)
+        proc = self.run_script("sync", "--dry-run", "--target", self.target.name)
+        self.assertIn("将纳入管理", proc.stdout)
+
+    def test_bug066_explicit_update_does_not_adopt_unregistered_copy(self):
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(self.tmp / "work-demo-root" / name, skill / name)
+        before = digest(self.data)
+        self.run_script("update", "root-skill", "--target", self.target)
+        self.assertFalse((skill / ".skill-manager.json").exists())
+        self.assertEqual(digest(self.data), before)
+
+    def test_bug067_multiple_json_roots_are_never_overwritten(self):
+        self.target.mkdir()
+        state = self.target / ".skills-manager.json"
+        broken = b'{"skills":{}}\n{"skills":{"other":{"repo":"a/b"}}}\n'
+        state.write_bytes(broken)
+        self.run_script("install", "--target", self.target, expected=1)
+        self.assertEqual(state.read_bytes(), broken)
+        self.assertFalse((self.target / "root-skill").exists())
+
+    def test_bug068_sync_does_not_adopt_through_directory_link(self):
+        external = self.tmp / "external"
+        external.mkdir()
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(self.tmp / "work-demo-root" / name, external / name)
+        self.target.mkdir()
+        skill = self.target / "root-skill"
+        try:
+            skill.symlink_to(external, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"无法创建符号链接：{exc}")
+        self.run_script("sync", "--target", self.target)
+        self.assertFalse((external / ".skill-manager.json").exists())
+        self.run_script("sync", "--force", "--target", self.target)
+        backup, = (self.target / ".backups").glob("root-skill-*")
+        self.assertTrue(backup.is_symlink())
+        self.assertFalse(skill.is_symlink())
+        self.assertFalse((external / ".skill-manager.json").exists())
+
+    def test_bug069_git_path_comparison_is_case_sensitive(self):
+        _, version = self.make_repo("demo", "case", "first")
+        entry = self.base_entry(repo="demo/case", path="first", version=version)
+        self.write_data([entry])
+        self.install()
+        self.write_data([dict(entry, path="FIRST")])
+        self.assertIn("来源变化", self.run_script("status", "--target", self.target).stdout)
+        self.assertIn("来源变化", self.run_script("sync", "--dry-run", "--target", self.target).stdout)
+
+    def test_bug070_force_backs_up_reserved_marker_even_when_payload_matches(self):
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(self.tmp / "work-demo-root" / name, skill / name)
+        marker = skill / ".skill-manager.json"
+        marker.write_bytes(b"{}")
+        proc = self.run_script("sync", "--dry-run", "--force", "--target", self.target)
+        self.assertIn("将备份并更新", proc.stdout)
+        self.assertEqual(marker.read_bytes(), b"{}")
+        self.run_script("sync", "--force", "--target", self.target)
+        backup, = (self.target / ".backups").glob("root-skill-*")
+        self.assertEqual((backup / marker.name).read_bytes(), b"{}")
+
+
+    def test_bug060_orphan_marker_protects_local_files_when_entry_is_missing(self):
+        self.install()
+        skill = self.target / "root-skill"
+        (self.target / ".skills-manager.json").unlink()
+        (skill / "SKILL.md").unlink()
+        (skill / "mine.txt").write_bytes(b"local")
+        self.run_script("update", "--target", self.target, expected=1)
+        self.assertEqual((skill / "mine.txt").read_bytes(), b"local")
+        self.assertFalse((self.target / ".backups").exists())
+
+    def test_bug063_directory_comparison_checks_link_targets(self):
+        work = self.tmp / "work-demo-root"
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        try:
+            (work / "link").symlink_to("payload.txt")
+            (skill / "link").symlink_to("SKILL.md")
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"无法创建符号链接：{exc}")
+        self.run_git("-C", work, "add", "link")
+        self.run_git("-C", work, "commit", "-qm", "link")
+        self.push_current(work, self.repo)
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, skill / name)
+        self.run_script("sync", "--target", self.target)
+        self.assertFalse((skill / ".skill-manager.json").exists())
+        (skill / "link").unlink()
+        (skill / "link").symlink_to("payload.txt")
+        self.run_script("sync", "--target", self.target)
+        self.assertTrue((skill / ".skill-manager.json").is_file())
+
+    @unittest.skipIf(os.name == "nt", "Windows 文件权限不使用 Unix 执行位")
+    def test_bug063_directory_comparison_checks_executable_mode(self):
+        work = self.tmp / "work-demo-root"
+        skill = self.target / "root-skill"
+        skill.mkdir(parents=True)
+        executable = work / "payload.txt"
+        executable.chmod(0o755)
+        self.run_git("-C", work, "update-index", "--chmod=+x", "payload.txt")
+        self.run_git("-C", work, "commit", "-qm", "executable")
+        self.push_current(work, self.repo)
+        for name in ("SKILL.md", "payload.txt"):
+            shutil.copyfile(work / name, skill / name)
+        self.run_script("sync", "--target", self.target)
+        self.assertFalse((skill / ".skill-manager.json").exists())
 
 
 @unittest.skipUnless(
